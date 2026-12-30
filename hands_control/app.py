@@ -1,0 +1,338 @@
+"""Camera loop, preview, hotkeys and statistics for hands_control."""
+from __future__ import annotations
+
+import ctypes
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .config import Settings
+from .gestures import Action, GestureEngine
+from .landmarks import HAND_CONNECTIONS, HandObservation, extract_features  # extract_features used by run_image
+from .mouse import BaseMouse, make_mouse
+from .tracker import HandTracker, TrackerOptions
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+WINDOW_NAME = "hands_control - F8 pause/resume | F9 quit"
+
+
+def _resolve_path(path_str: str) -> Path:
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    if p.exists():
+        return p.resolve()
+    return (PACKAGE_ROOT / p).resolve()
+
+
+def _screen_size(cfg: Settings) -> Tuple[int, int]:
+    w, h = int(cfg.screen_width), int(cfg.screen_height)
+    if (w <= 0 or h <= 0) and sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            try:
+                user32.SetProcessDPIAware()
+            except Exception:
+                pass
+            sw = int(user32.GetSystemMetrics(0))
+            sh = int(user32.GetSystemMetrics(1))
+            if w <= 0 and sw > 0:
+                w = sw
+            if h <= 0 and sh > 0:
+                h = sh
+        except Exception:
+            pass
+    return (w if w > 0 else 1920, h if h > 0 else 1080)
+
+
+def _key_down(vk: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
+    except Exception:
+        return False
+
+
+def _open_camera(cfg: Settings):
+    import cv2
+
+    table = {
+        "dshow": [cv2.CAP_DSHOW],
+        "msmf": [cv2.CAP_MSMF],
+        "auto": [cv2.CAP_DSHOW, cv2.CAP_MSMF],
+    }
+    last_error = ""
+    for backend in table[cfg.backend]:
+        cap = cv2.VideoCapture(int(cfg.camera_index), backend)
+        if not cap.isOpened():
+            cap.release()
+            last_error = f"backend {backend}: cannot open camera index {cfg.camera_index}"
+            continue
+        if cfg.fourcc == "MJPG":
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        elif cfg.fourcc == "YUY2":
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(cfg.capture_width))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(cfg.capture_height))
+        cap.set(cv2.CAP_PROP_FPS, float(cfg.capture_fps))
+        ok = False
+        for _ in range(5):  # warm-up: exposure / first frames can be dark
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                break
+            time.sleep(0.03)
+        if ok and frame is not None:
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            return cap, frame
+        last_error = f"backend {backend}: opened but no frame received"
+        cap.release()
+    raise RuntimeError("could not open camera: " + (last_error or "unknown error"))
+
+
+def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool):
+    import cv2
+
+    view = cv2.flip(frame, 1) if mirror else frame.copy()
+    h, w = view.shape[:2]
+
+    def to_px(pt):
+        x = 1.0 - pt[0] if mirror else pt[0]
+        return int(round(x * (w - 1))), int(round(pt[1] * (h - 1)))
+
+    if observation is not None:
+        if "PAUSED" in state:
+            line_color, pt_color = (150, 150, 150), (200, 200, 200)
+        elif state.startswith("drag"):
+            line_color, pt_color = (0, 140, 255), (0, 80, 255)
+        elif state.startswith("scroll"):
+            line_color, pt_color = (0, 220, 255), (0, 220, 255)
+        elif state.startswith("right"):
+            line_color, pt_color = (255, 0, 200), (255, 0, 200)
+        elif state.startswith("fist"):
+            line_color, pt_color = (140, 140, 140), (160, 160, 160)
+        else:
+            line_color, pt_color = (80, 230, 120), (0, 255, 0)
+        pts = [to_px(p) for p in observation.points]
+        for a, b in HAND_CONNECTIONS:
+            cv2.line(view, pts[a], pts[b], line_color, 2, cv2.LINE_AA)
+        for i, p in enumerate(pts):
+            if i in (4, 8, 12):
+                cv2.circle(view, p, 6, pt_color, -1, cv2.LINE_AA)
+            else:
+                cv2.circle(view, p, 3, (255, 255, 255), -1, cv2.LINE_AA)
+        # highlight the pinch pair currently measuring distance
+        if state.startswith("drag") or state.startswith("move"):
+            cv2.line(view, pts[4], pts[8], (0, 255, 255), 1, cv2.LINE_AA)
+        elif state.startswith("right"):
+            cv2.line(view, pts[4], pts[12], (255, 0, 255), 1, cv2.LINE_AA)
+        if state.startswith("scroll"):
+            cv2.arrowedLine(view, (w - 40, h // 2), (w - 40, h // 2 - 40), (0, 220, 255), 2, tipLength=0.3)
+
+    banner = f"{state} | {fps:4.1f} fps | infer {infer_ms:4.1f} ms"
+    cv2.rectangle(view, (0, 0), (w, 28), (0, 0, 0), -1)
+    color = (0, 140, 255) if "PAUSED" in state else (255, 255, 255)
+    cv2.putText(view, banner, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+    legend = "pinch L-click/drag | right pinch R-click | V scroll | fist freeze | F8 pause"
+    cv2.putText(view, legend, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
+    return view
+
+
+def run(cfg: Settings) -> Dict[str, object]:
+    cfg = cfg.validate()
+    cfg.screen_width, cfg.screen_height = _screen_size(cfg)
+    model_path = _resolve_path(cfg.model_path)
+    tracker = HandTracker(
+        TrackerOptions(
+            model_path=str(model_path),
+            num_hands=cfg.num_hands,
+            min_detection_confidence=cfg.min_detection_confidence,
+            min_tracking_confidence=cfg.min_tracking_confidence,
+        )
+    )
+
+    import cv2
+
+    cap = None
+    mouse: BaseMouse = make_mouse(cfg.dry_run)
+    actions_count: Counter = Counter()
+    frame_times: List[float] = []
+    infer_times: List[float] = []
+    frames = 0
+    hand_frames = 0
+    state = "PAUSED (F8)" if not cfg.start_enabled else "no hand"
+    t_start = time.perf_counter()
+    last_status = t_start
+    prev_f8 = prev_f9 = False
+    exit_code = 0
+    t_stop = t_start
+
+    try:
+        t_open0 = time.perf_counter()
+        cap, _first = _open_camera(cfg)
+        cfg.width_actual = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))  # type: ignore[attr-defined]
+        cfg.height_actual = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))  # type: ignore[attr-defined]
+        engine = GestureEngine(cfg)
+        # Measure FPS / duration from the moment the camera is actually ready,
+        # so webcam + model startup time does not dilute the runtime numbers.
+        t_start = time.perf_counter()
+        last_status = t_start
+        startup_s = t_start - t_open0
+        print(
+            f"[hands_control] camera opened: capture {cfg.width_actual}x{cfg.height_actual} @ {cap.get(cv2.CAP_PROP_FPS):.1f} fps requested {cfg.capture_fps}, "
+            f"backend={cfg.backend}, fourcc={cfg.fourcc} (startup {startup_s:.1f}s incl. model load + camera negotiation)",
+            flush=True,
+        )
+        print(
+            f"[hands_control] local model: {model_path.name} ({model_path.stat().st_size} bytes), mode={cfg.mode}, "
+            f"screen={cfg.screen_width}x{cfg.screen_height}, sensitivity={cfg.sensitivity}, dry_run={cfg.dry_run}",
+            flush=True,
+        )
+        if cfg.preview:
+            print("[hands_control] F8 = pause/resume, F9 = quit (or close the preview window)", flush=True)
+        else:
+            print("[hands_control] F8 = pause/resume, F9 = quit, Ctrl+C = quit", flush=True)
+
+        while True:
+            now = time.perf_counter()
+            if cfg.duration > 0 and now - t_start >= cfg.duration:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if now - t_start < 0.5:
+                    time.sleep(0.01)
+                    continue
+                print("[hands_control] camera read failed, stopping", flush=True)
+                exit_code = 2
+                break
+
+            # hotkeys (polled each frame; F8/F9 are global and do not need focus)
+            if sys.platform == "win32" and cfg.hotkey_vk:
+                f8 = _key_down(cfg.hotkey_vk)
+                if f8 and not prev_f8 and time.perf_counter() - t_start > 0.3:
+                    acts = engine.set_enabled(not engine.enabled)
+                    mouse.apply(acts)
+                    print(f"[hands_control] {'RESUMED' if engine.enabled else 'PAUSED'} (F8)", flush=True)
+                prev_f8 = f8
+                if cfg.quit_hotkey_vk:
+                    f9 = _key_down(cfg.quit_hotkey_vk)
+                    if f9 and not prev_f9:
+                        prev_f9 = f9
+                        break
+                    prev_f9 = f9
+
+            t_infer0 = time.perf_counter()
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            observation = tracker.detect(rgb, aspect=frame.shape[1] / float(frame.shape[0]))
+            infer_ms = (time.perf_counter() - t_infer0) * 1000.0
+
+            t_now = time.perf_counter() - t_start
+            actions: List[Action] = engine.update(t_now, observation)
+            mouse.apply(actions)
+            for a in actions:
+                actions_count[a.kind] += 1
+            if cfg.verbose:
+                for a in actions:
+                    if a.kind != "move" or abs(a.dx) + abs(a.dy) >= 1.0:
+                        print(f"  [{t_now:8.3f}s] {a.kind} dx={a.dx:.2f} dy={a.dy:.2f} value={a.value:.1f}", flush=True)
+
+            frames += 1
+            if observation is not None:
+                hand_frames += 1
+                state = engine.state
+            else:
+                state = "PAUSED (F8)" if not engine.enabled else "no hand"
+            frame_times.append(time.perf_counter() - now)
+            infer_times.append(infer_ms)
+
+            if cfg.preview:
+                view = _draw_preview(frame, observation, state, 1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0), infer_ms, cfg.mirror)
+                cv2.imshow(WINDOW_NAME, view)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord("q")):
+                    break
+                try:
+                    if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except Exception:
+                    pass
+
+            status_now = time.perf_counter()
+            if cfg.log_interval > 0 and status_now - last_status >= cfg.log_interval:
+                el = status_now - t_start
+                recent_fps = frames / el if el > 0 else 0.0
+                avg_inf = sum(infer_times[-30:]) / max(1, len(infer_times[-30:]))
+                print(
+                    f"[status] t={el:5.1f}s frames={frames} eff_fps={recent_fps:4.1f} infer_avg={avg_inf:5.1f}ms "
+                    f"hand={100.0 * hand_frames / max(1, frames):3.0f}% state={state} actions={dict(actions_count)}",
+                    flush=True,
+                )
+                last_status = status_now
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        t_stop = time.perf_counter()
+        try:
+            mouse.release_all()
+        except Exception:
+            pass
+        if cap is not None:
+            cap.release()
+        tracker.close()
+        if cfg.preview:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+    elapsed = max(1e-6, t_stop - t_start)
+    summary: Dict[str, object] = {
+        "frames": frames,
+        "elapsed_s": round(elapsed, 3),
+        "loop_fps": round(frames / elapsed, 2) if elapsed > 0 else 0.0,
+        "hand_frames": hand_frames,
+        "hand_pct": round(100.0 * hand_frames / frames, 1) if frames else 0.0,
+        "infer_avg_ms": round(sum(infer_times) / len(infer_times), 2) if infer_times else 0.0,
+        "infer_p95_ms": round(sorted(infer_times)[max(0, int(len(infer_times) * 0.95) - 1)], 2) if infer_times else 0.0,
+        "infer_max_ms": round(max(infer_times), 2) if infer_times else 0.0,
+        "frame_ms_avg": round(1000.0 * sum(frame_times) / len(frame_times), 2) if frame_times else 0.0,
+        "actions": dict(actions_count),
+        "exit_code": exit_code,
+    }
+    print("[summary] " + " ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+    return summary
+
+
+def run_image(cfg: Settings, image_path: str) -> Dict[str, object]:
+    """Run one still image through the local model (no camera, no mouse)."""
+    cfg = cfg.validate()
+    model_path = _resolve_path(cfg.model_path)
+    tracker = HandTracker(TrackerOptions(model_path=str(model_path), num_hands=2))
+    import cv2
+
+    try:
+        img = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise FileNotFoundError(f"cannot read image: {image_path}")
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        t0 = time.perf_counter()
+        obs = tracker.detect(rgb, aspect=img.shape[1] / float(img.shape[0]))
+        ms = (time.perf_counter() - t0) * 1000.0
+        if obs is None:
+            print(f"[image] {image_path}: no hand detected ({ms:.1f} ms)")
+            return {"hand": False, "ms": ms}
+        f = extract_features(obs.points, obs.aspect)
+        print(
+            f"[image] {image_path}: hand detected label={obs.label}({obs.score:.2f}) palm=({f.palm_x:.3f},{f.palm_y:.3f}) "
+            f"size={f.palm_size:.3f} pinch_index={f.pinch_index:.2f} pinch_middle={f.pinch_middle:.2f} "
+            f"extended={f.extended} v_sign={f.is_v_sign} fist={f.is_fist} ({ms:.1f} ms)"
+        )
+        return {"hand": True, "ms": ms, "features": f.__dict__}
+    finally:
+        tracker.close()

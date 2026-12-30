@@ -1,0 +1,117 @@
+"""User settings for hands_control (defaults, JSON loading, validation)."""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+@dataclass
+class Settings:
+    # ---- camera -----------------------------------------------------------
+    camera_index: int = 0
+    capture_width: int = 640
+    capture_height: int = 480
+    capture_fps: int = 30
+    backend: str = "dshow"            # dshow | msmf | auto
+    fourcc: str = "MJPG"              # MJPG | YUY2 | auto
+
+    # ---- model ------------------------------------------------------------
+    model_path: str = "models/hand_landmarker.task"
+    num_hands: int = 1
+    min_detection_confidence: float = 0.5
+    min_tracking_confidence: float = 0.5
+
+    # ---- pointer control --------------------------------------------------
+    mode: str = "relative"            # relative (touchpad-like) | absolute
+    mirror: bool = True               # raw webcam image is mirrored relative to the user
+    sensitivity: float = 1.6          # cursor travel per unit of hand travel
+    acceleration: float = 0.4         # extra gain at high speed (0 = off)
+    speed_ref: float = 1.5            # normalised hand speed that counts as "fast" (1/s)
+    min_cutoff: float = 1.2           # 1-Euro: lower = smoother when still
+    beta: float = 0.5                 # 1-Euro: higher = less lag when moving fast
+    d_cutoff: float = 1.0             # 1-Euro derivative cutoff
+    absolute_margin: float = 0.12     # absolute mode: usable band inside the frame
+    freeze_fist: bool = True          # closed fist lifts the virtual finger off the touchpad
+
+    # ---- gesture thresholds ----------------------------------------------
+    pinch_on: float = 0.35            # thumb-index ratio below this = pressed
+    pinch_off: float = 0.55           # above this = released (hysteresis)
+    right_pinch_on: float = 0.35      # thumb-middle ratio below this = right pinch
+    right_pinch_off: float = 0.55
+    press_frames: int = 2             # consecutive frames to confirm a pinch
+    scroll_frames: int = 2            # consecutive V-sign frames to enter scroll
+    scroll_gain: float = 12.0         # wheel notches per full frame height of hand travel
+    scroll_natural: bool = True       # hand down -> scroll up (natural touchpad direction)
+
+    # ---- app behaviour ----------------------------------------------------
+    screen_width: int = 0             # 0 = auto (primary monitor)
+    screen_height: int = 0
+    hotkey_vk: int = 0x77             # F8: pause / resume
+    quit_hotkey_vk: int = 0x78        # F9: quit (also Ctrl+C, or Esc/Q in preview)
+    start_enabled: bool = True
+    preview: bool = True
+    dry_run: bool = False             # never touch the real pointer
+    duration: float = 0.0             # seconds; 0 = run until quit
+    log_interval: float = 2.0         # seconds between status lines; 0 = quiet
+    verbose: bool = False
+
+    # ------------------------------------------------------------------
+    def validate(self) -> "Settings":
+        self.backend = str(self.backend).lower()
+        if self.backend not in ("dshow", "msmf", "auto"):
+            raise ValueError("backend must be dshow, msmf or auto")
+        self.fourcc = str(self.fourcc).upper()
+        if self.fourcc not in ("MJPG", "YUY2", "AUTO"):
+            raise ValueError("fourcc must be MJPG, YUY2 or auto")
+        self.mode = str(self.mode).lower()
+        if self.mode not in ("relative", "absolute"):
+            raise ValueError("mode must be relative or absolute")
+        self.capture_width = int(max(160, min(3840, self.capture_width)))
+        self.capture_height = int(max(120, min(2160, self.capture_height)))
+        self.capture_fps = int(max(5, min(240, self.capture_fps)))
+        self.num_hands = 1
+        if not (0.0 < self.pinch_on <= self.pinch_off):
+            raise ValueError("require 0 < pinch_on <= pinch_off")
+        if not (0.0 < self.right_pinch_on <= self.right_pinch_off):
+            raise ValueError("require 0 < right_pinch_on <= right_pinch_off")
+        self.press_frames = int(max(1, self.press_frames))
+        self.scroll_frames = int(max(1, self.scroll_frames))
+        self.sensitivity = float(max(0.05, self.sensitivity))
+        self.acceleration = float(max(0.0, self.acceleration))
+        self.speed_ref = float(max(0.05, self.speed_ref))
+        self.min_cutoff = float(max(0.01, self.min_cutoff))
+        self.beta = float(max(0.0, self.beta))
+        self.absolute_margin = float(max(0.0, min(0.45, self.absolute_margin)))
+        self.scroll_gain = float(max(0.0, self.scroll_gain))
+        self.log_interval = float(max(0.0, self.log_interval))
+        self.duration = float(max(0.0, self.duration))
+        return self
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def copy(self) -> "Settings":
+        return Settings(**self.to_dict())
+
+
+def load_settings(path: Optional[str] = None, overrides: Optional[Dict[str, Any]] = None) -> Settings:
+    """Load defaults <- JSON file <- overrides (None values are ignored)."""
+    data: Dict[str, Any] = {}
+    if path:
+        p = Path(path)
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("config file must contain a JSON object")
+        data.update(raw)
+    if overrides:
+        for k, v in overrides.items():
+            if v is not None:
+                data[k] = v
+    valid = {f.name for f in fields(Settings)}
+    unknown = sorted(set(data) - valid)
+    if unknown:
+        raise ValueError("unknown setting(s): " + ", ".join(unknown))
+    # JSON uses camelCase? No: accept the snake_case dataclass names only.
+    return Settings(**data).validate()

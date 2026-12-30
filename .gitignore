@@ -1,0 +1,17 @@
+# local dev / build / legacy eViacam workspace artifacts (not part of hands_control)
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/
+dl/
+src-upstream/
+work/
+probe.txt
+eviacam-2.1.4.zip
+*.egg-info/
+
+# local runtime outputs
+*.log
+snapshots/

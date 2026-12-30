@@ -1,0 +1,204 @@
+# hands_control
+
+用摄像头把 Windows 变成一块「隔空触控板」：**手势在空气里移动、左键点击/拖拽、右键、上下滚动鼠标指针**。画面全部在本机处理，不上传云端。
+
+- 当前版本：**v0.1.0（MVP，2026-12-30）**
+- 平台：Windows 10 / 11 x64
+- 技术栈：Python 3.12 + MediaPipe Tasks `HandLandmarker` 1.5.0（本地 CPU 推理）+ OpenCV 取流
+- 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）
+
+---
+
+## 一、现在能做什么
+
+| 能力 | 状态 |
+|---|---|
+| 张开手移动 → 指针相对移动（触控板式，1-Euro 滤波 + 速度自适应增益） | ✅ 已实现 |
+| 拇指+食指捏合 → 左键点击；捏住并移动 → 拖拽；松开 → 放下 | ✅ 已实现 |
+| 拇指+中指捏合 → 右键单击（每次捏合只触发一次） | ✅ 已实现 |
+| 食指+中指竖起（V 字）→ 滚动模式，上下移动手滚轮；水平移动不滚不点 | ✅ 已实现 |
+| 握拳 → 冻结指针（相当于手指离开触控板） | ✅ 已实现 |
+| 手移出画面 / 失焦 / F8 暂停 → 自动松开按住的左键（防粘键） | ✅ 已实现 |
+| 实时预览窗：骨架、当前手势、FPS、推理耗时 | ✅ 已实现 |
+| 相对 / 绝对两种指针模式、灵敏度/加速度/阈值全部可配置 | ✅ 已实现 |
+| 托盘图标、设置 GUI、安装器 exe、双手手势、横向滚动 | ⏳ 后续 |
+| 头部运动控制鼠标 | ✅ 另由同作者 [eViacam r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2) 提供（原生分辨率人脸光流） |
+| 眼睛视线指向 | ⏳ 已调研 [EyeGestures](https://github.com/NativeSensors/EyeGestures)，见 `docs/RESEARCH.md`，暂未接入 |
+
+> 阶段定位：先把「隔空触控板」的核心手感跑通（移动 / 左键 / 拖拽 / 右键 / 滚轮 / 急停）。所有识别都在 `hands_control` 进程里完成，画面不落盘、不发网络请求。
+
+## 二、手势说明
+
+| 手势 | 动作 | 细节 |
+|---|---|---|
+| 🖐 张开手、移动手掌 | 移动指针 | 相对模式默认 `sensitivity=1.6`；慢速移动更稳，快速移动加速（`acceleration=0.4`） |
+| 🤏 拇指 + 食指指尖相触 | 左键 | 快速捏一下就松开 = 单击；保持捏合并移动 = 拖拽；松开 = 放下 |
+| 拇指 + 中指指尖相触 | 右键单击 | 每次捏合只发一次，松开后才能再触发 |
+| ✌️ 食指、中指竖起，无名指和小指收起 | 滚轮模式 | 手向下移 = 滚轮向上（自然触控板方向）；手向上移 = 向下滚；此时指针冻结 |
+| ✊ 握拳 | 冻结指针 | 重新张开手后从当前位置继续，不会跳变 |
+| 手离开画面 | 冻结 + 松键 | 若正在拖拽会自动松开左键 |
+| `F8` | 暂停 / 恢复控制 | 全局热键，不需要窗口在前台；暂停时自动松开按住的左键 |
+| `F9` / 预览窗里按 `Esc` 或 `Q` | 退出 | 退出时同样会松开按键 |
+
+拇指同时靠近两根手指时按「离哪根指尖更近」判定，左右键互不误触；食指/中指与拇指之间带滞回（`pinch_on=0.35`、`pinch_off=0.55`），避免临界抖动。
+
+## 三、快速开始
+
+前置：Windows 10/11 x64，Python 3.12（本项目在 **3.12.10** 上开发测试；其他 3.10–3.13 版本未逐一实测），一个能出 640×480@30 的摄像头。
+
+```powershell
+# 在仓库根目录
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python tools\download_model.py   # 模型已随仓库提供；删了才需要重新下载
+```
+
+先安全试跑（只记录动作，**不会动真实鼠标**）：
+
+```powershell
+.venv\Scripts\python -m hands_control --dry-run --verbose
+# 或双击 run_dry_run.cmd
+```
+
+确认预览窗里手势识别正常后，再真实控制：
+
+```powershell
+.venv\Scripts\python -m hands_control
+# 或双击 run_hands_control.cmd
+```
+
+启动时摄像头协商约几秒。预览窗显示当前状态、FPS 和推理耗时。**第一次使用请先把手放在摄像头前确认能识别，按 F8 可随时暂停。**
+
+常用参数：
+
+```powershell
+python -m hands_control --mode absolute           # 绝对定位：手掌位置直接映射到屏幕
+python -m hands_control --sensitivity 2.2         # 指针更快
+python -m hands_control --acceleration 0          # 关闭速度加速
+python -m hands_control --width 1280 --height 720 # 请求 720p 采集（VM 里只测过 640x480@30）
+python -m hands_control --camera 1 --backend msmf
+python -m hands_control --start-paused            # 启动先暂停，按 F8 开始控制
+python -m hands_control --print-config            # 打印全部默认配置
+python -m hands_control --image some.jpg          # 离线单图检测模型（不碰摄像头/鼠标）
+```
+
+配置文件：复制 `config.example.json` 修改，再用 `--config my.json` 加载。所有字段见该文件；常用调参：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `mode` | `relative` | `relative` 触控板式相对移动；`absolute` 指向屏幕哪里就到哪里 |
+| `sensitivity` | `1.6` | 相对模式增益：手在画面里横向移动 10% 画面宽度，指针约移动 16% 屏宽 |
+| `acceleration` / `speed_ref` | `0.4` / `1.5` | 快速移动时额外增益（最高 `sensitivity×(1+acceleration)`）；设 `acceleration=0` 关闭 |
+| `min_cutoff` / `beta` | `1.2` / `0.5` | 1-Euro 滤波：`min_cutoff` 越大越跟手越抖，越小越稳越钝；`beta` 越大快速移动延迟越小 |
+| `pinch_on` / `pinch_off` | `0.35` / `0.55` | 左键捏合阈值（指尖距离 ÷ 掌心长度），下压 < on，松开 > off。容易误触就把 on 调小（如 0.30） |
+| `right_pinch_on` / `right_pinch_off` | `0.35` / `0.55` | 右键阈值 |
+| `press_frames` | `2` | 连续多少帧确认捏合（越大越不易误触，但点击略慢） |
+| `scroll_frames` | `2` | 连续多少帧 V 字进入滚动模式 |
+| `scroll_gain` | `12.0` | 手上下移动整幅画面高度对应的滚轮格数（12 格 ≈ 每移动 4% 画面高度滚一格） |
+| `scroll_natural` | `true` | `true`：手向下移 = 自然触控板方向（内容跟着手向下）；`false` 反向 |
+| `freeze_fist` | `true` | 握拳冻结指针 |
+| `mirror` | `true` | 原始摄像头画面左右镜像（自拍镜像）；若你的摄像头驱动已镜像导致方向相反，设 `false` |
+| `capture_width/height/fps` | 640 / 480 / 30 | 采集参数；手势模型内部输入固定较小，640×480@30 延迟最低；想减少预览模糊可试 1280×720 |
+| `preview` / `dry_run` / `duration` | `true` / `false` / `0` | 预览窗 / 不注入真实鼠标 / 运行 N 秒后退出（用于基准测试） |
+
+> 触发过热检测或觉得方向不对：先 `--dry-run --verbose` 看日志动作，再调 `mirror` 与阈值。
+
+## 四、实机验证记录（win11test 虚拟机，2026-12-30）
+
+环境：Windows 11 x64 虚拟机（4 vCPU / 8 GB），主机 Integrated Camera 经 VMware USB 直通；VM 内安装 Python 3.12.10、MediaPipe 1.5.0、opencv-contrib-python 5.1.0.95、numpy 2.6.0。摄像头实际出图 640×480@30（MJPG，DirectShow）。
+
+| 测试 | 结果 |
+|---|---|
+| 单元测试（几何/手势状态机/滤波/配置/鼠标 dry-run） | **41 项全部通过**（`python -m unittest discover -s tests`） |
+| 离线模型单图检测（MediaPipe 官方示例图 `woman_hands.jpg`） | 检测到 `Left(0.94)`，五指伸直特征正确，推理约 29 ms（含首次） |
+| 真实摄像头 + 预览窗，dry-run 运行 20 s | 600 帧，**29.99 fps**，推理均值 **10.39 ms**、P95 **13.52 ms**、最大 22.7 ms；预览渲染无报错 |
+| 真实摄像头无预览，dry-run 运行 15 s（最终代码） | 452 帧 / 15.024 s，**30.08 fps**，推理均值 **10.43 ms**、P95 **12.65 ms**、最大 21.53 ms（启动约 7.5 s，不计入运行 FPS） |
+| 真实摄像头前出现真人手部的一次运行（dry-run + F8 测试） | 361 帧中 27 帧检测到手（7.5%）；引擎实际输出 `left_down=1, move=4, left_up=1`；F8 按下日志依次出现 `PAUSED (F8)` → `RESUMED (F8)` → `PAUSED (F8)`，暂停期间无任何动作 |
+| Windows 鼠标后端（VM 内真实注入） | 相对移动 `(+60.3,-25.7)` → 光标实际位移 `(+60,-25)`，反向恢复原位精确；`left_down` 按下状态被系统读到、`left_up` 后释放；右键按下/抬起完成 |
+| 真实摄像头画面下的人脸自动检测（eViacam 测试旁证） | 上游 Haar 级联在该 VM 画面上未命中；手部 MediaPipe 模型能正常检出（见上） |
+
+**未验证 / 边界（如实说明）：**
+
+- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 41 项单元测试覆盖。
+- 未测试 1280×720/1080p 采集下的本程序延迟（VM 直通链路只稳定给 640×480@30；MediaPipe 内部输入尺寸固定，预计推理耗时变化不大，主要增加取流/缩放开销）。
+- 仅适配单摄像头、单手、单个主显示器；多显示器/高 DPI 缩放/多手尚未支持。绝对模式使用主屏物理像素。
+- 程序未签名、未打包 exe；需要 Python 3.10–3.13 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
+
+## 五、隐私与本地处理
+
+- `hands_control` 代码中**没有任何网络请求**：摄像头帧只在进程内存中传给 MediaPipe；只有 21 个手部关键点坐标交给手势状态机；不写视频、不保存截图、不发遥测。
+- 首次 `pip install` 与 `tools/download_model.py` 需要联网；仓库已包含 `models/hand_landmarker.task`（7,819,105 字节，SHA-256 `FBC2A30080C3C557093B5DDFC334698132EB341044CCEE322CCF8BCF3607CDE1`），之后可断网运行。
+- 模型来自 `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`（官方 MediaPipe 模型库）。MediaPipe 是 Google 的开源库；本项目只调用其本地 Tasks API。
+
+## 六、代码结构
+
+```
+hands_control/
+  __main__.py / cli.py     命令行入口与参数
+  config.py                Settings 数据类、JSON 加载与校验
+  landmarks.py             21 点手部几何：掌心/指伸/捏合/归一化
+  filters.py               1-Euro 自适应低通滤波器
+  gestures.py              触控板手势状态机（纯逻辑，可单测）
+  mouse.py                 Windows 鼠标注入 + DryRun 记录器
+  tracker.py               MediaPipe HandLandmarker 封装（本地推理）
+  app.py                   采集循环、预览绘制、热键、统计
+models/hand_landmarker.task  MediaPipe 手部关键点模型
+tools/download_model.py     模型下载与 SHA-256 校验
+tests/                      41 项单元测试 + 合成手部关键点生成器
+config.example.json         全量默认配置
+docs/RESEARCH.md            开源方案调研与取舍
+run_hands_control.cmd       启动真实控制
+run_dry_run.cmd             启动安全 dry-run
+```
+
+架构数据流：
+
+```
+摄像头帧 (OpenCV/DirectShow, 640x480@30)
+  → MediaPipe HandLandmarker（本机 CPU XNNPACK，约 9–12 ms/帧）
+  → HandObservation（21 个归一化关键点）
+  → extract_features（掌心位置、指伸、捏合比）
+  → GestureEngine（F8/状态机/1-Euro 滤波/速度增益）
+  → Action(move / left_down / left_up / right_click / scroll / warp)
+  → WindowsMouse（SetCursorPos 精确线性移动 + mouse_event 按键/滚轮；或 DryRunMouse）
+```
+
+为什么移动用 `SetCursorPos` 而不是相对 `mouse_event`：实测 `mouse_event` 的相对位移会被 Windows「提高指针精确度」曲线放大（请求 +60px 实得 +97px，且正反向不对称），手感不可控；`SetCursorPos` 逐帧基于当前光标位置位移，实测 +60/−26 精确线性，且仍与真实鼠标兼容（每次读取当前坐标再叠加）。
+
+## 七、测试
+
+```powershell
+.venv\Scripts\python -m unittest discover -s tests -v
+```
+
+不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标。
+
+真实模型/摄像头自检：
+
+```powershell
+python -m hands_control --image path\to\hand.jpg   # 单图检测，返回码 0 = 检出手
+python -m hands_control --dry-run --no-preview --duration 10 --log-interval 2
+```
+
+## 八、路线图
+
+- **v0.2**：手势参数自校准向导（引导捏合 3 秒自动算阈值）、托盘图标、打包独立 exe（PyInstaller）、横向滚动/缩放。
+- **v0.3**：头部姿态备用输入（复用本仓库同一套状态机与滤波，接 MediaPipe Face Landmarker 或 eViacam 风格光流）；多显示器与 DPI 适配；每应用配置。
+- **视线**：评估接入 EyeGestures 做「看向哪里 → 指针候选位置」，与手势点击/滚动组合；需先解决 GPL-3.0 许可边界与标定体验（见 `docs/RESEARCH.md`）。
+- **更深的手势**：双手捏合缩放、OK 手势确认、自定义手势录制。
+
+## 九、相关项目与致谢
+
+- [google-ai-edge/mediapipe](https://github.com/google-ai-edge/mediapipe) — 手部 21 点关键点本地推理（Apache-2.0），本项目主力引擎。
+- [LMKcn/eviacam](https://github.com/LMKcn/eviacam) — 本作者的 Enable Viacam Windows 社区构建：r2 支持摄像头原生分辨率人脸光流追踪与过载自适应降级，可作为头部控制方案，与 hands_control 互补。
+- [NativeSensors/EyeGestures](https://github.com/NativeSensors/EyeGestures) — 视线追踪候选（GPL-3.0，见调研文档，暂未接入）。
+- 其余候选（AirCursor、gesturemouse、virtual-mouse 等）的对比见 `docs/RESEARCH.md`。
+
+## 十、许可
+
+本仓库代码采用 MIT License，见 `LICENSE`。第三方依赖及其许可证：
+
+- MediaPipe / LiteRT：Apache-2.0
+- OpenCV（opencv-contrib-python）：Apache-2.0
+- NumPy：BSD-3-Clause
+- `models/hand_landmarker.task`：MediaPipe 官方发布的模型文件（Apache-2.0）
