@@ -543,24 +543,21 @@ class HandsControlGUI:
 
     @staticmethod
     def _child_python() -> str:
-        """Pick a Python interpreter that can import mediapipe/cv2.
+        """Use the same Python as the GUI, preferring its console sibling.
 
-        Prefer the installed runtime under %LOCALAPPDATA%\\hands_control\\venv
-        (normal integrity, usable from Low-integrity workspaces), then a
-        project .venv, then the interpreter running the GUI itself.
+        The GUI is normally started with pythonw.exe (no console); the control
+        child is started with python.exe next to it so its log/standard
+        streams always work. A single host-wide Python environment holds the
+        project dependencies (mediapipe, opencv, numpy).
         """
-        candidates = []
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            candidates.append(Path(local) / "hands_control" / "venv" / "Scripts" / "python.exe")
-        candidates.append(ROOT / ".venv" / "Scripts" / "python.exe")
-        candidates.append(ROOT / ".venv" / "bin" / "python")
-        for p in candidates:
-            try:
-                if p.is_file():
-                    return str(p)
-            except OSError:
-                pass
+        override = os.environ.get("HANDS_CONTROL_PYTHON")
+        if override and Path(override).is_file():
+            return override
+        exe = Path(sys.executable)
+        if sys.platform == "win32":
+            sibling = exe.with_name("python.exe")
+            if sibling.is_file():
+                return str(sibling)
         return sys.executable
 
     def _poll_proc(self) -> None:
