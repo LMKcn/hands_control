@@ -16,8 +16,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Local webcam air-touchpad: hand gestures control the Windows mouse. No cloud, no frames uploaded.",
     )
     p.add_argument("--version", action="version", version=f"hands_control {__version__}")
+    p.add_argument("--gui", action="store_true", help="open the settings / launcher GUI (Tkinter)")
     p.add_argument("--config", help="JSON settings file (see config.example.json)")
     p.add_argument("--dry-run", action="store_true", default=None, help="never touch the real pointer; only log actions")
+    p.add_argument("--real", action="store_true", default=None, help="force real pointer control even if config has dry_run=true")
     p.add_argument("--print-config", action="store_true", help="print the effective settings as JSON and exit")
     g = p.add_argument_group("camera")
     g.add_argument("--camera", type=int, help="camera index (default 0)")
@@ -33,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--mode", choices=["relative", "absolute"], help="relative = touchpad-like, absolute = point to screen")
     g.add_argument("--sensitivity", type=float, help="pointer gain for relative mode")
     g.add_argument("--acceleration", type=float, help="extra gain at high speed (0 disables)")
+    g.add_argument("--digital-speed", type=float, help="base speed in px/s for move_up/down/left/right actions")
     g.add_argument("--no-mirror", action="store_true", default=None, help="do not mirror raw webcam X displacement")
     g.add_argument("--no-freeze-fist", action="store_true", default=None, help="do not freeze the pointer on a closed fist")
     g = p.add_argument_group("runtime")
@@ -59,6 +62,7 @@ def main(argv: Optional[list] = None) -> int:
         "mode": args.mode,
         "sensitivity": args.sensitivity,
         "acceleration": args.acceleration,
+        "digital_speed": args.digital_speed,
         "duration": args.duration,
         "log_interval": args.log_interval,
         "verbose": args.verbose,
@@ -66,6 +70,8 @@ def main(argv: Optional[list] = None) -> int:
     for k, v in mapping.items():
         if v is not None:
             overrides[k] = v
+    if args.real:
+        overrides["dry_run"] = False
     if args.no_mirror:
         overrides["mirror"] = False
     if args.no_freeze_fist:
@@ -83,6 +89,11 @@ def main(argv: Optional[list] = None) -> int:
     if args.print_config:
         print(json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False))
         return 0
+
+    if args.gui:
+        from .gui import run_gui
+
+        return run_gui(config_path=args.config)
 
     from .app import run, run_image
 

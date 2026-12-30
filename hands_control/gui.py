@@ -1,0 +1,652 @@
+"""Tkinter settings & launcher GUI for hands_control.
+
+Tabs:
+  1. 控制与灵敏度   - pointer mode, sensitivity/acceleration, smoothing, wheel,
+                      pinch thresholds, runtime checkboxes.
+  2. 手势 → 鼠标动作 - editable mapping table: add / update / delete arbitrary
+                      gesture -> mouse action pairs (left button, right button,
+                      wheel up/down/follow, move up/down/left/right, follow palm).
+  3. 摄像头与高级   - camera capture mode, model path, confidence thresholds,
+                      absolute-mode margin, wheel repeat rate, screen size.
+
+Bottom bar: save / save as / reset, then "干跑测试" (dry-run, never touches the
+real mouse), "启动控制" (real), "暂停/恢复(F8)" and "停止(F9)". Settings are
+saved to config.json next to the project and the control loop runs as a child
+process (so the GUI stays responsive and can be closed/reopened separately).
+
+Run:  python -m hands_control --gui     or double-click run_gui.cmd
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+from typing import Any, Dict, List, Optional
+
+from . import __version__
+from .config import Settings, load_settings
+from .mappings import ACTION_IDS, ACTION_LABELS, GESTURE_IDS, GESTURE_LABELS, Mapping, default_mappings
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG = ROOT / "config.json"
+RUN_LOG = ROOT / "hands_control-run.log"
+
+FLOAT_FIELDS = {
+    "sensitivity", "acceleration", "speed_ref", "min_cutoff", "beta", "d_cutoff",
+    "absolute_margin", "pinch_on", "pinch_off", "scroll_gain", "digital_speed",
+    "wheel_repeat_s", "log_interval", "min_detection_confidence", "min_tracking_confidence",
+}
+
+
+class HandsControlGUI:
+    def __init__(self, root: tk.Tk, config_path: Optional[str] = None) -> None:
+        self.root = root
+        self.root.title(f"hands_control {__version__} — 隔空触控板控制台")
+        self.root.geometry("1080x820")
+        self.root.minsize(920, 680)
+        try:
+            for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont"):
+                tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        except Exception:
+            pass
+
+        self.config_path: Path = Path(config_path).resolve() if config_path else DEFAULT_CONFIG
+        self.load_warning = ""
+        try:
+            if self.config_path.exists():
+                self.settings = load_settings(str(self.config_path))
+            else:
+                self.settings = Settings().validate()
+        except Exception as e:  # corrupt or manually edited file: keep GUI usable
+            self.settings = Settings().validate()
+            self.load_warning = f"配置文件读取失败，已使用默认值：{e}"
+        self.mappings: List[Mapping] = [Mapping(m.gesture, m.action, m.enabled) for m in self.settings.gesture_map]
+
+        self._vars: Dict[str, Any] = {}
+        self._display_updaters: List[Any] = []
+        self.proc: Optional[subprocess.Popen] = None
+        self._log_file = None
+        self.status_var = tk.StringVar(value="")
+        self.config_label_var = tk.StringVar(value="")
+        self._editor_gesture = tk.StringVar()
+        self._editor_action = tk.StringVar()
+        self._editor_enabled = tk.BooleanVar(value=True)
+
+        self._build_style()
+        self._build_header()
+        self._build_notebook()
+        self._build_bottom()
+        self._restore_ui_from_settings()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        msg = f"就绪。配置文件：{self.config_path}"
+        if self.load_warning:
+            msg = self.load_warning + " | " + msg
+        self.status_var.set(msg)
+
+    # ------------------------------------------------------------------ style
+    def _build_style(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            if "vista" in style.theme_names():
+                style.theme_use("vista")
+            elif "clam" in style.theme_names():
+                style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 15, "bold"))
+        style.configure("Hint.TLabel", foreground="#555555")
+        style.configure("Status.TLabel", foreground="#1a4f8a")
+        style.configure("Start.TButton", font=("Microsoft YaHei UI", 10, "bold"))
+
+    # ------------------------------------------------------------------ header
+    def _build_header(self) -> None:
+        frm = ttk.Frame(self.root, padding=(12, 8, 12, 2))
+        frm.pack(fill="x")
+        ttk.Label(frm, text="hands_control 隔空触控板", style="Title.TLabel").pack(side="left")
+        ttk.Label(frm, text=f"v{__version__} · 画面仅在本机处理，不上传云端", style="Hint.TLabel").pack(side="left", padx=(12, 0), pady=(6, 0))
+        ttk.Label(frm, textvariable=self.config_label_var, style="Hint.TLabel").pack(side="right", pady=(6, 0))
+
+    # ------------------------------------------------------------------ widgets helpers
+    def _add_scale(self, parent, row: int, label: str, field: str, frm: float, to: float, fmt: str = "{:.2f}") -> int:
+        var = tk.DoubleVar(value=float(getattr(self.settings, field)))
+        self._vars[field] = var
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=5)
+        val_lbl = ttk.Label(parent, width=7, anchor="e")
+
+        def on_change(_value=None, var=var, lbl=val_lbl, fmt=fmt):
+            try:
+                lbl.configure(text=fmt.format(float(var.get())))
+            except Exception:
+                pass
+
+        scale = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal", length=230, command=on_change)
+        scale.grid(row=row, column=1, sticky="w", padx=4, pady=5)
+        val_lbl.grid(row=row, column=2, sticky="w", padx=(2, 8), pady=5)
+        self._display_updaters.append(on_change)
+        on_change()
+        return row + 1
+
+    def _add_spin(self, parent, row: int, label: str, field: str, frm: float, to: float, inc: float = 1, width: int = 7, integer: bool = True, pady: int = 4) -> int:
+        if field == "wheel_repeat_ms":
+            initial = int(round(self.settings.wheel_repeat_s * 1000.0))
+        else:
+            initial = getattr(self.settings, field)
+        var = tk.IntVar(value=int(initial)) if integer else tk.DoubleVar(value=float(initial))
+        self._vars[field] = var
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=pady)
+        ttk.Spinbox(parent, from_=frm, to=to, increment=inc, textvariable=var, width=width).grid(row=row, column=1, sticky="w", padx=4, pady=pady)
+        return row + 1
+
+    def _add_check(self, parent, row: int, text: str, field: str, col: int = 0, span: int = 3) -> int:
+        var = tk.BooleanVar(value=bool(getattr(self.settings, field)))
+        self._vars[field] = var
+        ttk.Checkbutton(parent, text=text, variable=var).grid(row=row, column=col, columnspan=span, sticky="w", padx=6, pady=4)
+        return row + 1
+
+    # ------------------------------------------------------------------ notebook
+    def _build_notebook(self) -> None:
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=(4, 6))
+        self.tab_control = ttk.Frame(self.notebook, padding=8)
+        self.tab_map = ttk.Frame(self.notebook, padding=8)
+        self.tab_adv = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(self.tab_control, text="  控制与灵敏度  ")
+        self.notebook.add(self.tab_map, text="  手势 → 鼠标动作  ")
+        self.notebook.add(self.tab_adv, text="  摄像头与高级  ")
+        self._build_control_tab()
+        self._build_map_tab()
+        self._build_advanced_tab()
+
+    def _build_control_tab(self) -> None:
+        tab = self.tab_control
+        tab.columnconfigure(0, weight=1, uniform="ctrl")
+        tab.columnconfigure(1, weight=1, uniform="ctrl")
+
+        left = ttk.LabelFrame(tab, text="指针与灵敏度", padding=6)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        r = 0
+        ttk.Label(left, text="指针模式").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=5)
+        mode_frame = ttk.Frame(left)
+        mode_frame.grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=5)
+        mode_var = tk.StringVar(value=self.settings.mode)
+        self._vars["mode"] = mode_var
+        ttk.Radiobutton(mode_frame, text="相对（触控板式）", variable=mode_var, value="relative").pack(side="left")
+        ttk.Radiobutton(mode_frame, text="绝对（指向屏幕位置）", variable=mode_var, value="absolute").pack(side="left", padx=(10, 0))
+        r += 1
+        r = self._add_scale(left, r, "灵敏度（指针速度）", "sensitivity", 0.2, 5.0)
+        r = self._add_scale(left, r, "加速度（快移额外增益）", "acceleration", 0.0, 2.0)
+        r = self._add_scale(left, r, "静止平滑（越小越稳）", "min_cutoff", 0.2, 5.0)
+        r = self._add_scale(left, r, "快速跟手（越大延迟越小）", "beta", 0.0, 3.0)
+        r = self._add_scale(left, r, "四向移动速度（px/s 基准）", "digital_speed", 40, 1500, "{:.0f}")
+
+        right = ttk.LabelFrame(tab, text="滚轮与点击", padding=6)
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
+        r = 0
+        r = self._add_scale(right, r, "滚轮速度（格/屏高）", "scroll_gain", 1.0, 40.0, "{:.1f}")
+        scroll_nat = tk.BooleanVar(value=self.settings.scroll_natural)
+        self._vars["scroll_natural"] = scroll_nat
+        ttk.Checkbutton(right, text="滚轮自然方向（手向下 → 页面向上滚）", variable=scroll_nat).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        r += 1
+        r = self._add_scale(right, r, "捏合按下阈值（越小越不易误触）", "pinch_on", 0.15, 0.60)
+        r = self._add_scale(right, r, "捏合松开阈值（滞回）", "pinch_off", 0.40, 0.90)
+        r = self._add_spin(right, r, "捏合确认帧数（防抖）", "press_frames", 1, 8)
+        r = self._add_spin(right, r, "滚轮连续间隔（毫秒）", "wheel_repeat_ms", 40, 1000, 10, width=7)
+
+        opts = ttk.LabelFrame(tab, text="运行时选项", padding=6)
+        opts.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 2))
+        row = 0
+        row = self._add_check(opts, row, "镜像画面（自拍镜像；若方向相反请取消）", "mirror", col=0, span=2)
+        row = self._add_check(opts, row, "握拳冻结指针（未给握拳绑定动作时生效）", "freeze_fist", col=0, span=2)
+        row = self._add_check(opts, row, "启动后立即启用控制（不勾选 = 先暂停，按 F8 开始）", "start_enabled", col=0, span=2)
+        ttk.Checkbutton(opts, text="显示实时预览窗（骨架+状态）", variable=self._bool_var("preview")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        ttk.Checkbutton(opts, text="仅试运行（不控制真实鼠标）", variable=self._bool_var("dry_run")).grid(row=row, column=1, sticky="w", padx=6, pady=4)
+        ttk.Label(tab, text="提示：全局热键 F8 暂停/恢复，F9 退出；预览窗内 Esc/Q 也可退出。所有参数改动需点“保存配置”或启动时自动保存。", style="Hint.TLabel", wraplength=980).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _bool_var(self, field: str) -> tk.BooleanVar:
+        var = tk.BooleanVar(value=bool(getattr(self.settings, field)))
+        self._vars[field] = var
+        return var
+
+    def _build_map_tab(self) -> None:
+        tab = self.tab_map
+        ttk.Label(
+            tab,
+            text="把任意手势绑定到鼠标动作：左键（点击/拖拽）、右键、滚轮（跟随手 / 向上 / 向下）、上移 / 下移 / 左移 / 右移，或跟随手掌自由移动。\n"
+                 "修改只影响本机配置；同一种手势可以绑定多个动作，方向移动与连续滚轮在保持手势时持续生效。",
+            style="Hint.TLabel", wraplength=1000, justify="left",
+        ).pack(fill="x", pady=(0, 6))
+
+        table_frame = ttk.Frame(tab)
+        table_frame.pack(fill="both", expand=True)
+        columns = ("enabled", "gesture", "action")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=8, selectmode="browse")
+        self.tree.heading("enabled", text="启用")
+        self.tree.heading("gesture", text="手势")
+        self.tree.heading("action", text="鼠标动作")
+        self.tree.column("enabled", width=60, anchor="center", stretch=False)
+        self.tree.column("gesture", width=330, anchor="w")
+        self.tree.column("action", width=330, anchor="w")
+        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        editor = ttk.LabelFrame(tab, text="编辑映射", padding=8)
+        editor.pack(fill="x", pady=(8, 0))
+        editor.columnconfigure(1, weight=1)
+        ttk.Checkbutton(editor, text="启用此映射", variable=self._editor_enabled).grid(row=0, column=0, columnspan=2, sticky="w", padx=4, pady=4)
+        ttk.Label(editor, text="手势").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        self.cb_gesture = ttk.Combobox(editor, textvariable=self._editor_gesture, state="readonly", width=42, values=list(GESTURE_LABELS.values()))
+        self.cb_gesture.grid(row=1, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(editor, text="鼠标动作").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+        self.cb_action = ttk.Combobox(editor, textvariable=self._editor_action, state="readonly", width=42, values=list(ACTION_LABELS.values()))
+        self.cb_action.grid(row=2, column=1, sticky="w", padx=4, pady=4)
+
+        btns = ttk.Frame(editor)
+        btns.grid(row=3, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 2))
+        ttk.Button(btns, text="添加为新映射", command=self._add_mapping).pack(side="left")
+        ttk.Button(btns, text="更新选中", command=self._update_mapping).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="删除选中", command=self._delete_mapping).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="恢复默认映射", command=self._reset_mappings).pack(side="left", padx=(8, 0))
+        ttk.Label(btns, text="（点击表格中的一行可载入下方编辑）", style="Hint.TLabel").pack(side="left", padx=(12, 0))
+        self._editor_gesture.set(GESTURE_LABELS["point"])
+        self._editor_action.set(ACTION_LABELS["move_up"])
+
+    def _build_advanced_tab(self) -> None:
+        tab = self.tab_adv
+        tab.columnconfigure(0, weight=1, uniform="adv")
+        tab.columnconfigure(1, weight=1, uniform="adv")
+
+        cam = ttk.LabelFrame(tab, text="摄像头采集", padding=6)
+        cam.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        r = 0
+        r = self._add_spin(cam, r, "摄像头编号（0 = 首个）", "camera_index", 0, 9)
+        r = self._add_spin(cam, r, "采集宽度（像素）", "capture_width", 160, 3840, 80, width=8)
+        r = self._add_spin(cam, r, "采集高度（像素）", "capture_height", 120, 2160, 60, width=8)
+        r = self._add_spin(cam, r, "采集帧率（fps）", "capture_fps", 5, 120, 5, width=8)
+        ttk.Label(cam, text="采集后端").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=4)
+        backend_var = tk.StringVar(value=self.settings.backend)
+        self._vars["backend"] = backend_var
+        ttk.Combobox(cam, textvariable=backend_var, state="readonly", values=["dshow", "msmf", "auto"], width=10).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        r += 1
+        ttk.Label(cam, text="像素格式").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=4)
+        fourcc_var = tk.StringVar(value=self.settings.fourcc)
+        self._vars["fourcc"] = fourcc_var
+        ttk.Combobox(cam, textvariable=fourcc_var, state="readonly", values=["MJPG", "YUY2", "auto"], width=10).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        r += 1
+
+        model = ttk.LabelFrame(tab, text="识别模型", padding=6)
+        model.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        r = 0
+        ttk.Label(model, text="模型文件").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=4)
+        model_var = tk.StringVar(value=self.settings.model_path)
+        self._vars["model_path"] = model_var
+        ttk.Entry(model, textvariable=model_var, width=34).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        ttk.Button(model, text="浏览…", command=self._browse_model).grid(row=r, column=2, padx=(2, 8), pady=4)
+        r += 1
+        r = self._add_scale(model, r, "手部检测置信度", "min_detection_confidence", 0.05, 0.95)
+        r = self._add_scale(model, r, "手部跟踪置信度", "min_tracking_confidence", 0.05, 0.95)
+
+        adv = ttk.LabelFrame(tab, text="高级参数", padding=6)
+        adv.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
+        r = 0
+        r = self._add_scale(adv, r, "绝对模式边缘留空", "absolute_margin", 0.0, 0.45)
+        r = self._add_spin(adv, r, "V 字进入滚轮确认帧数", "scroll_frames", 1, 10)
+        r = self._add_scale(adv, r, "状态日志刷新间隔（秒，0=安静）", "log_interval", 0.0, 10.0, "{:.1f}")
+        r = self._add_spin(adv, r, "逻辑屏宽（0=自动取主屏）", "screen_width", 0, 10000, 100, width=8)
+        r = self._add_spin(adv, r, "逻辑屏高（0=自动取主屏）", "screen_height", 0, 10000, 100, width=8)
+        verbose_var = tk.BooleanVar(value=self.settings.verbose)
+        self._vars["verbose"] = verbose_var
+        ttk.Checkbutton(adv, text="在日志里记录每个动作（verbose）", variable=verbose_var).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        r += 1
+
+        ttk.Label(
+            tab,
+            text="说明：模型已随仓库提供（models/hand_landmarker.task）。改采集宽高/帧率后若画面异常，先把后端换成 auto 或 msmf 再试。\n"
+                 "画面只在 Python 进程内处理，不上传。",
+            style="Hint.TLabel", wraplength=1000, justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _browse_model(self) -> None:
+        p = filedialog.askopenfilename(title="选择 hand_landmarker.task", filetypes=[("MediaPipe task model", "*.task"), ("All files", "*.*")], initialdir=str(ROOT / "models"))
+        if p:
+            try:
+                rel = Path(p).resolve().relative_to(ROOT)
+                self._vars["model_path"].set(str(rel))
+            except ValueError:
+                self._vars["model_path"].set(p)
+
+    # ------------------------------------------------------------------ mappings UI
+    def _gesture_label(self, gid: str) -> str:
+        return GESTURE_LABELS.get(gid, gid)
+
+    def _action_label(self, aid: str) -> str:
+        return ACTION_LABELS.get(aid, aid)
+
+    def _refresh_tree(self, select: Optional[int] = None) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for i, m in enumerate(self.mappings):
+            g = self._gesture_label(m.gesture)
+            if not m.enabled:
+                g = "（停用）" + g
+            self.tree.insert("", "end", iid=str(i), values=("✓" if m.enabled else "", g, self._action_label(m.action)))
+        if select is not None and 0 <= select < len(self.mappings):
+            iid = str(select)
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+
+    def _selected_index(self) -> Optional[int]:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        try:
+            return int(sel[0])
+        except ValueError:
+            return None
+
+    def _on_tree_select(self, _event=None) -> None:
+        idx = self._selected_index()
+        if idx is None or idx >= len(self.mappings):
+            return
+        m = self.mappings[idx]
+        self._editor_enabled.set(m.enabled)
+        self._editor_gesture.set(self._gesture_label(m.gesture))
+        self._editor_action.set(self._action_label(m.action))
+
+    def _editor_pair(self):
+        gid = next((k for k, v in GESTURE_LABELS.items() if v == self._editor_gesture.get()), None)
+        aid = next((k for k, v in ACTION_LABELS.items() if v == self._editor_action.get()), None)
+        if gid is None or aid is None:
+            messagebox.showwarning("映射不完整", "请选择手势和鼠标动作。")
+            return None
+        return gid, aid
+
+    def _add_mapping(self) -> None:
+        pair = self._editor_pair()
+        if pair is None:
+            return
+        gid, aid = pair
+        for i, m in enumerate(self.mappings):
+            if m.gesture == gid and m.action == aid:
+                self._refresh_tree(select=i)
+                self.status_var.set(f"该映射已存在：{self._gesture_label(gid)} → {self._action_label(aid)}")
+                return
+        self.mappings.append(Mapping(gid, aid, bool(self._editor_enabled.get())))
+        self._refresh_tree(select=len(self.mappings) - 1)
+        self.status_var.set(f"已添加映射：{self._gesture_label(gid)} → {self._action_label(aid)}（保存或启动时写入配置）")
+
+    def _update_mapping(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            messagebox.showinfo("未选中", "请先在表格中选择要修改的映射行。")
+            return
+        pair = self._editor_pair()
+        if pair is None:
+            return
+        gid, aid = pair
+        for i, m in enumerate(self.mappings):
+            if i != idx and m.gesture == gid and m.action == aid:
+                self.status_var.set("更新失败：已存在相同的 手势→动作 映射。")
+                return
+        self.mappings[idx] = Mapping(gid, aid, bool(self._editor_enabled.get()))
+        self._refresh_tree(select=idx)
+        self.status_var.set(f"已更新映射：{self._gesture_label(gid)} → {self._action_label(aid)}（保存或启动时写入配置）")
+
+    def _delete_mapping(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            messagebox.showinfo("未选中", "请先在表格中选择要删除的映射行。")
+            return
+        m = self.mappings.pop(idx)
+        self._refresh_tree(select=min(idx, len(self.mappings) - 1) if self.mappings else None)
+        self.status_var.set(f"已删除映射：{self._gesture_label(m.gesture)} → {self._action_label(m.action)}（保存或启动时写入配置）")
+
+    def _reset_mappings(self) -> None:
+        self.mappings = default_mappings()
+        self._refresh_tree(select=0)
+        self.status_var.set("已恢复默认手势映射（保存或启动时写入配置）")
+
+    # ------------------------------------------------------------------ settings <-> UI
+    def _restore_ui_from_settings(self) -> None:
+        s = self.settings
+        for field, var in self._vars.items():
+            try:
+                if field == "wheel_repeat_ms":
+                    var.set(int(round(s.wheel_repeat_s * 1000)))
+                else:
+                    var.set(getattr(s, field))
+            except Exception:
+                pass
+        for upd in self._display_updaters:
+            upd()
+        self._refresh_tree()
+        self.config_label_var.set(f"配置文件：{self.config_path.name}")
+
+    def _collect_settings(self) -> Settings:
+        data: Dict[str, Any] = self.settings.to_dict()
+        for field, var in self._vars.items():
+            value = var.get()
+            if field == "wheel_repeat_ms":
+                data["wheel_repeat_s"] = round(float(value) / 1000.0, 3)
+                continue
+            if field in FLOAT_FIELDS:
+                value = round(float(value), 4)
+            elif field in ("camera_index", "capture_width", "capture_height", "capture_fps", "press_frames", "scroll_frames", "screen_width", "screen_height"):
+                value = int(value)
+            data[field] = value
+        # GUI exposes one pinch pair; keep the legacy middle-finger fields in sync.
+        data["right_pinch_on"] = data.get("pinch_on", self.settings.pinch_on)
+        data["right_pinch_off"] = data.get("pinch_off", self.settings.pinch_off)
+        data["gesture_map"] = [m.to_dict() for m in self.mappings]
+        return Settings(**data).validate()
+
+    def _sync_ui_from_settings(self) -> None:
+        self._restore_ui_from_settings()
+
+    # ------------------------------------------------------------------ save / reset actions
+    def _save_config(self, path: Optional[Path] = None, quiet: bool = False) -> Optional[Path]:
+        try:
+            cfg = self._collect_settings()
+        except Exception as e:
+            messagebox.showerror("配置无效", f"无法保存配置：\n{e}")
+            return None
+        target = Path(path) if path else self.config_path
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as e:
+            messagebox.showerror("保存失败", f"无法写入 {target}：\n{e}")
+            return None
+        self.settings = cfg
+        self.mappings = [Mapping(m.gesture, m.action, m.enabled) for m in cfg.gesture_map]
+        self.config_path = target
+        self.config_label_var.set(f"配置文件：{self.config_path.name}")
+        if not quiet:
+            self.status_var.set(f"已保存配置：{target}")
+        return target
+
+    def _save_action(self) -> None:
+        self._save_config()
+
+    def _save_as_action(self) -> None:
+        p = filedialog.asksaveasfilename(title="另存配置", defaultextension=".json", initialfile="config.json", filetypes=[("JSON 配置文件", "*.json")], initialdir=str(ROOT))
+        if p:
+            self._save_config(Path(p))
+
+    def _reset_all_defaults(self) -> None:
+        if not messagebox.askyesno("恢复默认参数", "将所有参数和手势映射恢复为默认值？\n（尚未保存，点“保存配置”后才会写入文件。）"):
+            return
+        self.settings = Settings().validate()
+        self.mappings = default_mappings()
+        self._restore_ui_from_settings()
+        self.status_var.set("已恢复全部默认参数与映射（尚未保存）")
+
+    # ------------------------------------------------------------------ running child process
+    @staticmethod
+    def _tap_key(vk: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            u = ctypes.windll.user32
+            u.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_uint, ctypes.c_void_p]
+            u.keybd_event.restype = None
+            u.keybd_event(int(vk), 0, 0, 0)
+            time.sleep(0.12)
+            u.keybd_event(int(vk), 0, 2, 0)
+            return True
+        except Exception:
+            return False
+
+    def _running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _set_running_ui(self, running: bool) -> None:
+        state = "disabled" if running else "normal"
+        for btn in getattr(self, "_run_buttons", []):
+            btn.configure(state=state)
+
+    def _launch(self, dry_run: bool) -> None:
+        if self._running():
+            messagebox.showinfo("正在运行", "已有运行中的控制进程，请先点“停止(F9)”或等待其结束。")
+            return
+        cfg_path = self._save_config(quiet=True)
+        if cfg_path is None:
+            return
+        args = [sys.executable, "-m", "hands_control", "--config", str(cfg_path), "--dry-run" if dry_run else "--real"]
+        try:
+            self._log_file = open(RUN_LOG, "w", encoding="utf-8")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            self.proc = subprocess.Popen(
+                args, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=self._log_file, stderr=subprocess.STDOUT,
+                creationflags=flags, env=env,
+            )
+        except Exception as e:
+            messagebox.showerror("启动失败", f"无法启动 hands_control：\n{e}")
+            return
+        mode = "干跑测试（不控制真实鼠标）" if dry_run else "真实控制"
+        self.status_var.set(f"已启动{mode}，PID={self.proc.pid}；日志：{RUN_LOG.name}。控制中可按 F8 暂停/恢复。")
+        self._set_running_ui(True)
+        self.root.after(350, self._poll_proc)
+
+    def _poll_proc(self) -> None:
+        p = self.proc
+        if p is None:
+            return
+        rc = p.poll()
+        if rc is None:
+            self.root.after(500, self._poll_proc)
+            return
+        self.proc = None
+        self._set_running_ui(False)
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:
+                pass
+            self._log_file = None
+        self.status_var.set(f"控制进程已结束（返回码 {rc}）。日志：{RUN_LOG}")
+
+    def _pause_resume(self) -> None:
+        if not self._running():
+            self.status_var.set("当前没有运行中的控制进程。")
+            return
+        if self._tap_key(0x77):  # F8
+            self.status_var.set(f"已向控制进程发送 F8（暂停/恢复）。PID={self.proc.pid}")
+        else:
+            self.status_var.set("当前平台无法发送 F8。")
+
+    def _stop(self) -> None:
+        p = self.proc
+        if p is None or p.poll() is not None:
+            self.status_var.set("当前没有运行中的控制进程。")
+            return
+        self.status_var.set(f"正在停止控制进程 PID={p.pid}…")
+        self.root.update_idletasks()
+        sent = self._tap_key(0x78)  # F9: graceful quit (releases held buttons)
+        if not sent:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        try:
+            p.wait(timeout=1.5)
+        except Exception:
+            try:
+                p.terminate()
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+        self._poll_proc()
+
+    def _on_close(self) -> None:
+        p = self.proc
+        if p is not None and p.poll() is None:
+            if not self._tap_key(0x78):
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            try:
+                p.wait(timeout=1.2)
+            except Exception:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:
+                pass
+        self.root.destroy()
+
+    # ------------------------------------------------------------------ bottom bar
+    def _build_bottom(self) -> None:
+        bottom = ttk.Frame(self.root, padding=(12, 4, 12, 10))
+        bottom.pack(fill="x")
+        row1 = ttk.Frame(bottom)
+        row1.pack(fill="x")
+        ttk.Button(row1, text="保存配置", command=self._save_action).pack(side="left")
+        ttk.Button(row1, text="另存为…", command=self._save_as_action).pack(side="left", padx=(6, 0))
+        ttk.Button(row1, text="恢复默认参数", command=self._reset_all_defaults).pack(side="left", padx=(6, 0))
+
+        self._run_buttons = []
+        btn_stop = ttk.Button(row1, text="停止 (F9)", command=self._stop)
+        btn_stop.pack(side="right")
+        btn_pause = ttk.Button(row1, text="暂停 / 恢复 (F8)", command=self._pause_resume)
+        btn_pause.pack(side="right", padx=(0, 6))
+        btn_dry = ttk.Button(row1, text="保存并干跑测试", command=lambda: self._launch(dry_run=True))
+        btn_dry.pack(side="right", padx=(0, 6))
+        self._run_buttons.append(btn_dry)
+        btn_run = ttk.Button(row1, text="保存并启动控制", command=lambda: self._launch(dry_run=False), style="Start.TButton")
+        btn_run.pack(side="right", padx=(0, 6))
+        self._run_buttons.append(btn_run)
+
+        row2 = ttk.Frame(bottom)
+        row2.pack(fill="x", pady=(6, 0))
+        self.status_label = ttk.Label(row2, textvariable=self.status_var, style="Status.TLabel", wraplength=1040, justify="left")
+        self.status_label.pack(fill="x")
+        row2.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(200, e.width - 10)))
+
+
+def run_gui(config_path: Optional[str] = None) -> int:
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"hands_control: cannot open GUI: {e}", file=sys.stderr)
+        return 1
+    HandsControlGUI(root, config_path=config_path)
+    root.mainloop()
+    return 0

@@ -12,6 +12,9 @@ probe.txt
 eviacam-2.1.4.zip
 *.egg-info/
 
+# local GUI settings written by the user (not the example config)
+config.json
+
 # local runtime outputs
 *.log
 snapshots/

@@ -27,6 +27,30 @@
   "scroll_frames": 2,
   "scroll_gain": 12.0,
   "scroll_natural": true,
+  "wheel_repeat_s": 0.12,
+  "digital_speed": 400.0,
+  "gesture_map": [
+    {
+      "gesture": "pinch_index",
+      "action": "left_button",
+      "enabled": true
+    },
+    {
+      "gesture": "pinch_middle",
+      "action": "right_button",
+      "enabled": true
+    },
+    {
+      "gesture": "v_sign",
+      "action": "wheel_follow",
+      "enabled": true
+    },
+    {
+      "gesture": "open_palm",
+      "action": "move_follow",
+      "enabled": true
+    }
+  ],
   "screen_width": 0,
   "screen_height": 0,
   "hotkey_vk": 119,

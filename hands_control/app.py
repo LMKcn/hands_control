@@ -95,7 +95,7 @@ def _open_camera(cfg: Settings):
     raise RuntimeError("could not open camera: " + (last_error or "unknown error"))
 
 
-def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool):
+def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = ""):
     import cv2
 
     view = cv2.flip(frame, 1) if mirror else frame.copy()
@@ -138,9 +138,27 @@ def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps
     cv2.rectangle(view, (0, 0), (w, 28), (0, 0, 0), -1)
     color = (0, 140, 255) if "PAUSED" in state else (255, 255, 255)
     cv2.putText(view, banner, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
-    legend = "pinch L-click/drag | right pinch R-click | V scroll | fist freeze | F8 pause"
-    cv2.putText(view, legend, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
+    if legend:
+        cv2.putText(view, legend[:118], (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1, cv2.LINE_AA)
     return view
+
+
+def _mapping_legend(cfg: Settings) -> str:
+    short_g = {
+        "open_palm": "open palm", "fist": "fist", "v_sign": "V", "point": "point",
+        "three_fingers": "3 fingers", "ok_sign": "OK", "pinch_index": "pinch index",
+        "pinch_middle": "pinch middle", "pinch_ring": "pinch ring", "pinch_pinky": "pinch pinky",
+    }
+    short_a = {
+        "left_button": "L click/drag", "right_button": "R click", "wheel_follow": "wheel",
+        "wheel_up": "wheel up", "wheel_down": "wheel down", "move_follow": "move",
+        "move_up": "move up", "move_down": "move down", "move_left": "move left", "move_right": "move right",
+    }
+    parts = [f"{short_g.get(m.gesture, m.gesture)}: {short_a.get(m.action, m.action)}" for m in cfg.gesture_map if m.enabled]
+    if cfg.freeze_fist and not any(m.enabled and m.gesture == "fist" for m in cfg.gesture_map):
+        parts.append("fist: freeze")
+    parts.append("F8 pause")
+    return " | ".join(parts)
 
 
 def run(cfg: Settings) -> Dict[str, object]:
@@ -171,6 +189,7 @@ def run(cfg: Settings) -> Dict[str, object]:
     prev_f8 = prev_f9 = False
     exit_code = 0
     t_stop = t_start
+    legend = _mapping_legend(cfg)
 
     try:
         t_open0 = time.perf_counter()
@@ -251,7 +270,7 @@ def run(cfg: Settings) -> Dict[str, object]:
             infer_times.append(infer_ms)
 
             if cfg.preview:
-                view = _draw_preview(frame, observation, state, 1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0), infer_ms, cfg.mirror)
+                view = _draw_preview(frame, observation, state, 1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0), infer_ms, cfg.mirror, legend)
                 cv2.imshow(WINDOW_NAME, view)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):

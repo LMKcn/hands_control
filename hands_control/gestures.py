@@ -1,29 +1,42 @@
-"""Touchpad-like hand gesture state machine.
+"""Configurable, touchpad-like gesture engine.
 
-Turns a stream of HandObservation (or None) into pointer Actions. It is pure
-logic (no camera, no MediaPipe, no OS calls), which keeps it deterministic and
-unit-testable with synthetic landmarks.
+The engine turns a stream of HandObservation (or None) into pointer Actions.
+Which gesture triggers which mouse action is data-driven: every row in
+``Settings.gesture_map`` binds one gesture name (see mappings.GESTURE_LABELS)
+to one mouse action (see mappings.ACTION_LABELS). The default mapping
+reproduces the v0.1 touchpad:
 
-Default mapping (air touchpad):
+  * open hand (open_palm)          -> move_follow (relative / absolute pointer)
+  * thumb + index pinch (index)    -> left_button (tap = click, hold + move = drag)
+  * thumb + middle pinch (middle)  -> right_button (one click per pinch)
+  * V sign (v_sign)                -> wheel_follow (vertical hand motion = wheel)
+  * closed fist                    -> implicit freeze when it has no binding
 
-  * open hand / index finger   -> move the pointer (relative, like a touchpad)
-  * thumb + index pinch        -> left button: quick pinch = click,
-                                  keep pinched and move = drag,
-                                  release = drop
-  * thumb + middle pinch       -> right click (fires once per pinch)
-  * V sign (index + middle up) -> scroll mode: move hand up/down to wheel;
-                                  pointer is frozen while in this mode
-  * closed fist                -> freeze pointer (lift finger off touchpad)
-  * hand lost / F8 paused      -> release any held button and freeze
+Extra bindings can be added in the GUI, e.g.::
+
+    point          -> move_up      (hold index pointed up? any pose works)
+    three_fingers  -> move_right
+    pinch_ring     -> wheel_down
+    fist           -> left_button
+
+Action vocabulary (mappings.ACTION_LABELS):
+  left_button, right_button,
+  wheel_follow (dynamic), wheel_up / wheel_down (auto-repeat while held),
+  move_follow (free 2-D palm tracking),
+  move_up, move_down, move_left, move_right (continuous while gesture active).
+
+This module is pure logic (no camera, no MediaPipe, no OS calls), which keeps
+it deterministic and unit-testable with synthetic landmarks.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .config import Settings
 from .filters import OneEuroFilter
 from .landmarks import HandFeatures, HandObservation, extract_features
+from .mappings import MOTION_ACTIONS
 
 WHEEL_DELTA = 120.0
 
@@ -36,24 +49,30 @@ class Action:
     value: float = 0.0
 
 
+@dataclass
+class _MappingState:
+    mapping: object           # mappings.Mapping
+    active: bool = False
+    count: int = 0
+    next_fire: float = 0.0
+
+
 class GestureEngine:
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
         self.enabled: bool = bool(cfg.start_enabled)
         self.left_down: bool = False
-        self.right_latched: bool = False
-        self.right_suppressed: bool = False
         self.in_scroll: bool = False
         self.scroll_accum: float = 0.0
         self.features: Optional[HandFeatures] = None
-        self._index_frames = 0
-        self._right_frames = 0
-        self._v_frames = 0
+        self._states: List[_MappingState] = [_MappingState(m) for m in cfg.gesture_map]
+        self._pinched: Optional[str] = None
         self._fx = OneEuroFilter(cfg.min_cutoff, cfg.beta, cfg.d_cutoff)
         self._fy = OneEuroFilter(cfg.min_cutoff, cfg.beta, cfg.d_cutoff)
         self._prev_filtered = None      # tuple[float, float] | None
         self._prev_abs = None           # tuple[float, float] | None (screen px)
         self._last_move_t: Optional[float] = None
+        self._last_update_t: Optional[float] = None
         self._prev_scroll_y: Optional[float] = None
 
     # ------------------------------------------------------------------ helpers
@@ -65,13 +84,13 @@ class GestureEngine:
         self._last_move_t = None
 
     def _reset_transient(self) -> None:
-        self._index_frames = 0
-        self._right_frames = 0
-        self._v_frames = 0
+        for st in self._states:
+            st.active = False
+            st.count = 0
+            st.next_fire = 0.0
+        self._pinched = None
         self.in_scroll = False
         self.scroll_accum = 0.0
-        self.right_latched = False
-        self.right_suppressed = False
         self._prev_scroll_y = None
         self._reset_motion()
 
@@ -91,6 +110,80 @@ class GestureEngine:
         self.enabled = enabled
         return actions
 
+    # ------------------------------------------------------------------ gestures
+    def _update_pinch(self, f: HandFeatures) -> Optional[str]:
+        """Which fingertip is currently pinched with the thumb, with hysteresis.
+
+        Only the nearest fingertip can be pinched; a closed fist is never a
+        pinch. Once a finger is pinched it stays selected until its ratio
+        exceeds the release threshold, so drags do not flicker between fingers.
+        """
+        cfg = self.cfg
+        self_ratios: Dict[str, float] = {
+            "index": f.pinch_index,
+            "middle": f.pinch_middle,
+            "ring": f.pinch_ring,
+            "pinky": f.pinch_pinky,
+        }
+        on_thr = {
+            "index": cfg.pinch_on,
+            "middle": cfg.right_pinch_on,
+            "ring": cfg.pinch_on,
+            "pinky": cfg.pinch_on,
+        }
+        off_thr = {
+            "index": cfg.pinch_off,
+            "middle": cfg.right_pinch_off,
+            "ring": cfg.pinch_off,
+            "pinky": cfg.pinch_off,
+        }
+        if f.is_fist:
+            self._pinched = None
+            return None
+        cur = self._pinched
+        if cur is not None:
+            if self_ratios[cur] < off_thr[cur]:
+                return cur
+            self._pinched = None
+        candidates = [(self_ratios[k], k) for k in self_ratios if self_ratios[k] < on_thr[k]]
+        self._pinched = min(candidates)[1] if candidates else None
+        return self._pinched
+
+    @staticmethod
+    def _raw_gestures(f: HandFeatures, pinched: Optional[str]) -> Dict[str, bool]:
+        e = f.extended
+        index, middle, ring, pinky = (
+            bool(e.get("index", False)),
+            bool(e.get("middle", False)),
+            bool(e.get("ring", False)),
+            bool(e.get("pinky", False)),
+        )
+        no_pinch = pinched is None
+        return {
+            "open_palm": index and middle and ring and pinky and no_pinch,
+            "fist": f.is_fist,
+            "v_sign": index and middle and not ring and not pinky and no_pinch,
+            "point": index and not middle and not ring and not pinky and no_pinch,
+            "three_fingers": index and middle and ring and not pinky and no_pinch,
+            "ok_sign": pinched == "index" and middle and ring and pinky,
+            "pinch_index": pinched == "index",
+            "pinch_middle": pinched == "middle",
+            "pinch_ring": pinched == "ring",
+            "pinch_pinky": pinched == "pinky",
+        }
+
+    def _need_frames(self, mapping) -> int:
+        cfg = self.cfg
+        # Continuous pointer motion starts on the first frame (the follow
+        # filter also establishes its baseline on the first frame).
+        if mapping.action in MOTION_ACTIONS:
+            return 1
+        # Wheel-follow is the V-sign style motion wheel: use its own debounce.
+        if mapping.action == "wheel_follow":
+            return max(1, int(cfg.scroll_frames))
+        # Buttons and auto-repeat wheel require confirmation frames.
+        return max(1, int(cfg.press_frames))
+
     @property
     def state(self) -> str:
         if not self.enabled:
@@ -101,13 +194,29 @@ class GestureEngine:
             return "scroll"
         if self.left_down:
             return "drag / left down"
-        if not self.right_suppressed and (
-            self.features.pinch_middle < self.cfg.right_pinch_on or self.right_latched
-        ):
+        active = [st.mapping.action for st in self._states if st.active]
+        if "right_button" in active:
             return "right pinch"
+        names = {
+            "move_follow": "move",
+            "move_up": "move up",
+            "move_down": "move down",
+            "move_left": "move left",
+            "move_right": "move right",
+            "left_button": "left",
+            "wheel_up": "wheel up",
+            "wheel_down": "wheel down",
+        }
+        shown = []
+        for a in active:
+            n = names.get(a)
+            if n and n not in shown:
+                shown.append(n)
+        if shown:
+            return " + ".join(shown)
         if self.cfg.freeze_fist and self.features.is_fist:
             return "fist (freeze)"
-        return "move"
+        return "idle"
 
     # ------------------------------------------------------------------ main step
     def update(self, t: float, observation: Optional[HandObservation]) -> List[Action]:
@@ -123,104 +232,128 @@ class GestureEngine:
         if observation is None:
             self._release_left(actions)
             self._reset_transient()
+            self._last_update_t = None
             self.features = None
             return actions
 
         f = extract_features(observation.points, observation.aspect)
         self.features = f
 
-        # ---------------- scroll mode (V sign) -------------------------------
-        v_now = f.is_v_sign
-        if self.in_scroll:
-            if not v_now:
-                # leave scroll mode; rebaseline motion so the pointer does not jump
-                self.in_scroll = False
-                self._v_frames = 0
-                self.scroll_accum = 0.0
-                self._prev_scroll_y = None
-                self._reset_motion()
-                self._index_frames = 0
-                self._right_frames = 0
-                self.right_latched = False
-                return actions
-            # accumulate wheel notches from vertical hand travel
-            if self._prev_scroll_y is not None and cfg.scroll_gain > 0.0:
-                dy_norm = f.palm_y - self._prev_scroll_y
-                sign = 1.0 if cfg.scroll_natural else -1.0
-                self.scroll_accum += dy_norm * cfg.scroll_gain * sign
-                notches = int(self.scroll_accum)  # truncates toward zero
-                if notches != 0:
-                    actions.append(Action("scroll", value=notches * WHEEL_DELTA))
-                    self.scroll_accum -= notches
-            self._prev_scroll_y = f.palm_y
-            self._reset_motion()
-            return actions
+        # per-frame dt for continuous directional actions
+        if self._last_update_t is None:
+            dt = 1.0 / 30.0
+        else:
+            dt = t - self._last_update_t
+            if dt <= 1e-4 or dt > 0.5:
+                dt = 1.0 / 30.0
+        self._last_update_t = t
 
-        if v_now:
-            self._v_frames += 1
-            if self._v_frames >= cfg.scroll_frames:
+        pinched = self._update_pinch(f)
+        raw = self._raw_gestures(f, pinched)
+
+        # ---- evaluate every mapping row ------------------------------------
+        layers = []
+        for st in self._states:
+            m = st.mapping
+            r = bool(m.enabled) and bool(raw.get(m.gesture, False))
+            need = self._need_frames(m)
+            activated = deactivated = False
+            if not st.active:
+                if r:
+                    st.count += 1
+                    if st.count >= need:
+                        st.active = True
+                        st.count = 0
+                        activated = True
+                else:
+                    st.count = 0
+            else:
+                if not r:
+                    st.active = False
+                    st.count = 0
+                    deactivated = True
+            layers.append((st, activated, deactivated))
+
+        left_wanted = any(st.active and st.mapping.action == "left_button" for st in self._states)
+        right_active = any(st.active and st.mapping.action == "right_button" for st in self._states)
+
+        # ---- buttons ---------------------------------------------------------
+        right_fired = False
+        for st, activated, _ in layers:
+            if activated and st.mapping.action == "right_button" and not right_fired:
+                actions.append(Action("right_click"))
+                right_fired = True
+
+        if left_wanted and not self.left_down:
+            actions.append(Action("left_down"))
+            self.left_down = True
+        elif not left_wanted and self.left_down:
+            actions.append(Action("left_up"))
+            self.left_down = False
+
+        # ---- wheel that follows vertical hand motion -------------------------
+        wheel_follow_now = any(st.active and st.mapping.action == "wheel_follow" for st in self._states)
+        if wheel_follow_now:
+            if not self.in_scroll or self._prev_scroll_y is None:
                 self.in_scroll = True
-                self._release_left(actions)
-                self._index_frames = 0
-                self._right_frames = 0
                 self.scroll_accum = 0.0
                 self._prev_scroll_y = f.palm_y
-                self._reset_motion()
-                return actions
-        else:
-            self._v_frames = 0
-
-        # The thumb can only touch one finger tip at a time: whichever tip is
-        # closer wins, so a left pinch near the middle finger never turns into
-        # a right click and vice versa.
-        right_candidate = f.pinch_middle < cfg.right_pinch_on and f.pinch_middle < f.pinch_index
-        left_candidate = f.pinch_index < cfg.pinch_on and f.pinch_index <= f.pinch_middle
-
-        # ---------------- right click: thumb + middle pinch ------------------
-        if not self.left_down and not self.right_suppressed:
-            if right_candidate:
-                self._right_frames += 1
-                if self._right_frames >= cfg.press_frames and not self.right_latched:
-                    actions.append(Action("right_click"))
-                    self.right_latched = True
             else:
-                self._right_frames = 0
-                if f.pinch_middle > cfg.right_pinch_off:
-                    self.right_latched = False
+                if cfg.scroll_gain > 0.0:
+                    dy_norm = f.palm_y - self._prev_scroll_y
+                    sign = 1.0 if cfg.scroll_natural else -1.0
+                    self.scroll_accum += dy_norm * cfg.scroll_gain * sign
+                    notches = int(self.scroll_accum)  # truncates toward zero
+                    if notches != 0:
+                        actions.append(Action("scroll", value=notches * WHEEL_DELTA))
+                        self.scroll_accum -= notches
+                self._prev_scroll_y = f.palm_y
         else:
-            self._right_frames = 0
-            # re-arm right click only after both pinch pairs are clearly open
-            if f.pinch_index > cfg.pinch_off and f.pinch_middle > cfg.right_pinch_off:
-                self.right_suppressed = False
+            self.in_scroll = False
+            self.scroll_accum = 0.0
+            self._prev_scroll_y = None
 
-        # ---------------- left click / drag: thumb + index pinch -------------
-        if not self.left_down:
-            if left_candidate:
-                self._index_frames += 1
-                if self._index_frames >= cfg.press_frames:
-                    actions.append(Action("left_down"))
-                    self.left_down = True
-                    self.right_suppressed = True
-                    self._index_frames = 0
-            else:
-                self._index_frames = 0
-        else:
-            if f.pinch_index > cfg.pinch_off:
-                actions.append(Action("left_up"))
-                self.left_down = False
-                self._index_frames = 0
+        # ---- wheel_up / wheel_down: one notch on press, then auto-repeat -----
+        for st, activated, _ in layers:
+            a = st.mapping.action
+            if a not in ("wheel_up", "wheel_down"):
+                continue
+            sign = 1.0 if a == "wheel_up" else -1.0
+            if activated:
+                actions.append(Action("scroll", value=sign * WHEEL_DELTA))
+                st.next_fire = t + cfg.wheel_repeat_s
+            elif st.active and t >= st.next_fire:
+                actions.append(Action("scroll", value=sign * WHEEL_DELTA))
+                st.next_fire = t + cfg.wheel_repeat_s
 
-        # ---------------- freeze pointer while doing a right pinch ---------
-        if not self.left_down and not self.right_suppressed and f.pinch_middle < cfg.right_pinch_off:
+        # ---- four cardinal movement actions (continuous while held) ----------
+        step = cfg.digital_speed * cfg.sensitivity * dt
+        dir_x = 0.0
+        dir_y = 0.0
+        for st in self._states:
+            if not st.active:
+                continue
+            a = st.mapping.action
+            if a == "move_up":
+                dir_y -= step
+            elif a == "move_down":
+                dir_y += step
+            elif a == "move_left":
+                dir_x -= step
+            elif a == "move_right":
+                dir_x += step
+        if abs(dir_x) >= 0.01 or abs(dir_y) >= 0.01:
+            actions.append(Action("move", dx=dir_x, dy=dir_y))
+
+        # ---- pointer following the palm (free 2-D touchpad motion) -----------
+        follow_now = any(st.active and st.mapping.action == "move_follow" for st in self._states)
+        fist_mapping_active = any(st.active and st.mapping.gesture == "fist" for st in self._states)
+        fist_freeze = bool(cfg.freeze_fist and f.is_fist and not fist_mapping_active and not self.left_down)
+        allow_follow = (follow_now or self.left_down) and not right_active and not fist_freeze
+        if not allow_follow:
             self._reset_motion()
             return actions
 
-        # ---------------- fist = lift the finger off the touchpad ------------
-        if cfg.freeze_fist and f.is_fist and not self.left_down:
-            self._reset_motion()
-            return actions
-
-        # ---------------- pointer movement -----------------------------------
         fx = self._fx(f.palm_x, t)
         fy = self._fy(f.palm_y, t)
 
@@ -233,16 +366,16 @@ class GestureEngine:
             return actions
         prev_x, prev_y = self._prev_filtered
         self._prev_filtered = (fx, fy)
-        dt = 1.0 / 30.0 if self._last_move_t is None else (t - self._last_move_t)
-        if dt <= 1e-4:
-            dt = 1.0 / 30.0
+        dt_m = 1.0 / 30.0 if self._last_move_t is None else (t - self._last_move_t)
+        if dt_m <= 1e-4:
+            dt_m = 1.0 / 30.0
         self._last_move_t = t
 
         dx_n = fx - prev_x
         dy_n = fy - prev_y
         if cfg.mirror:
             dx_n = -dx_n
-        speed = (dx_n * dx_n + dy_n * dy_n) ** 0.5 / dt  # normalised screen widths per second
+        speed = (dx_n * dx_n + dy_n * dy_n) ** 0.5 / dt_m  # normalised screen widths per second
         gain = cfg.sensitivity * (1.0 + cfg.acceleration * min(1.0, speed / cfg.speed_ref))
         dx_px = dx_n * cfg.screen_width * gain
         dy_px = dy_n * cfg.screen_height * gain

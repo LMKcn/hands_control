@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+from .mappings import Mapping, default_mappings, normalize_mappings
 
 
 @dataclass
@@ -44,6 +46,11 @@ class Settings:
     scroll_frames: int = 2            # consecutive V-sign frames to enter scroll
     scroll_gain: float = 12.0         # wheel notches per full frame height of hand travel
     scroll_natural: bool = True       # hand down -> scroll up (natural touchpad direction)
+    wheel_repeat_s: float = 0.12      # auto-repeat interval for wheel_up / wheel_down (seconds)
+    digital_speed: float = 400.0      # base pointer speed for move_up/down/left/right (px/s at sensitivity 1.0)
+
+    # ---- customizable gesture -> mouse action bindings --------------------
+    gesture_map: List[Mapping] = field(default_factory=default_mappings)
 
     # ---- app behaviour ----------------------------------------------------
     screen_width: int = 0             # 0 = auto (primary monitor)
@@ -58,6 +65,9 @@ class Settings:
     verbose: bool = False
 
     # ------------------------------------------------------------------
+    def __post_init__(self) -> None:
+        self.gesture_map = normalize_mappings(self.gesture_map)
+
     def validate(self) -> "Settings":
         self.backend = str(self.backend).lower()
         if self.backend not in ("dshow", "msmf", "auto"):
@@ -85,6 +95,9 @@ class Settings:
         self.beta = float(max(0.0, self.beta))
         self.absolute_margin = float(max(0.0, min(0.45, self.absolute_margin)))
         self.scroll_gain = float(max(0.0, self.scroll_gain))
+        self.wheel_repeat_s = float(max(0.02, min(2.0, self.wheel_repeat_s)))
+        self.digital_speed = float(max(10.0, min(5000.0, self.digital_speed)))
+        self.gesture_map = normalize_mappings(self.gesture_map)
         self.log_interval = float(max(0.0, self.log_interval))
         self.duration = float(max(0.0, self.duration))
         return self

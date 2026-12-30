@@ -67,6 +67,8 @@ class HandFeatures:
     palm_size: float
     pinch_index: float          # thumb tip <-> index tip distance / palm size
     pinch_middle: float         # thumb tip <-> middle tip distance / palm size
+    pinch_ring: float = 1.0     # thumb tip <-> ring tip distance / palm size
+    pinch_pinky: float = 1.0    # thumb tip <-> pinky tip distance / palm size
     extended: Dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -122,6 +124,8 @@ def extract_features(points: Sequence[Point], aspect: float) -> HandFeatures:
         palm_size=size,
         pinch_index=pinch_ratio(points, aspect, INDEX_TIP),
         pinch_middle=pinch_ratio(points, aspect, MIDDLE_TIP),
+        pinch_ring=pinch_ratio(points, aspect, RING_TIP),
+        pinch_pinky=pinch_ratio(points, aspect, PINKY_TIP),
         extended=ext,
     )
 

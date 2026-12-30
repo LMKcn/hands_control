@@ -2,7 +2,7 @@
 
 用摄像头把 Windows 变成一块「隔空触控板」：**手势在空气里移动、左键点击/拖拽、右键、上下滚动鼠标指针**。画面全部在本机处理，不上传云端。
 
-- 当前版本：**v0.1.0（MVP，2026-12-30）**
+- 当前版本：**v0.2.0（GUI + 自定义手势映射，2026-12-30）**
 - 平台：Windows 10 / 11 x64
 - 技术栈：Python 3.12 + MediaPipe Tasks `HandLandmarker` 1.5.0（本地 CPU 推理）+ OpenCV 取流
 - 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）
@@ -21,7 +21,9 @@
 | 手移出画面 / 失焦 / F8 暂停 → 自动松开按住的左键（防粘键） | ✅ 已实现 |
 | 实时预览窗：骨架、当前手势、FPS、推理耗时 | ✅ 已实现 |
 | 相对 / 绝对两种指针模式、灵敏度/加速度/阈值全部可配置 | ✅ 已实现 |
-| 托盘图标、设置 GUI、安装器 exe、双手手势、横向滚动 | ⏳ 后续 |
+| **Tkinter 控制台 GUI**：常用参数、灵敏度滑杆、映射增删改、保存/干跑/启动/暂停/停止 | ✅ v0.2.0 |
+| **自定义手势 → 鼠标动作映射**：左键、右键、滚轮（跟随/向上/向下）、上移/下移/左移/右移、跟随手掌 | ✅ v0.2.0 |
+| 托盘图标、独立 exe、双手手势、横向滚动 | ⏳ 后续 |
 | 头部运动控制鼠标 | ✅ 另由同作者 [eViacam r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2) 提供（原生分辨率人脸光流） |
 | 眼睛视线指向 | ⏳ 已调研 [EyeGestures](https://github.com/NativeSensors/EyeGestures)，见 `docs/RESEARCH.md`，暂未接入 |
 
@@ -69,6 +71,37 @@ python -m venv .venv
 
 启动时摄像头协商约几秒。预览窗显示当前状态、FPS 和推理耗时。**第一次使用请先把手放在摄像头前确认能识别，按 F8 可随时暂停。**
 
+### 图形界面（推荐日常使用）
+
+```powershell
+.venv\Scripts\python -m hands_control --gui
+# 或双击 run_gui.cmd（无控制台窗口）
+```
+
+GUI 有三个页签，底部是保存与运行按钮，修改值后点「保存配置」或直接点启动按钮（会自动保存到项目根目录 `config.json`）：
+
+| 页签 | 内容 |
+|---|---|
+| **控制与灵敏度** | 指针相对/绝对模式；灵敏度、加速度、静止平滑 `min_cutoff`、快速跟手 `beta`、四向移动速度；滚轮速度与自然方向、捏合按下/松开阈值、捏合确认帧数、滚轮连续间隔；镜像、握拳冻结、启动即启用、实时预览、仅试运行等开关 |
+| **手势 → 鼠标动作** | 表格列出当前映射；选中一行可载入下方编辑，或直接点「添加为新映射」/「更新选中」/「删除选中」/「恢复默认映射」。下拉框提供 10 种手势与 10 种鼠标动作（见下） |
+| **摄像头与高级** | 摄像头编号/分辨率/帧率/后端/像素格式、模型路径浏览、手部检测/跟踪置信度、绝对模式边缘留空、V 字进入滚轮确认帧数、状态日志间隔、逻辑屏宽高、verbose |
+
+底部按钮：`保存配置`、`另存为…`、`恢复默认参数`；右侧 `保存并启动控制`（真实鼠标）、`保存并干跑测试`（加 `--dry-run`，不碰真实鼠标）、`暂停 / 恢复 (F8)`、`停止 (F9)`。启动后控制进程在独立子进程运行，日志写入项目根目录 `hands_control-run.log`；GUI 状态栏显示 PID 与退出码。点击停止会发送 F9 让控制进程优雅退出并松开所有按住的按键。
+
+**可绑定的手势**（10 种）：张开手掌、握拳、V 字（食指+中指）、只伸食指、三指（食+中+无名指）、OK 手势（拇指食指成圈、余三指伸直）、拇指捏食指、拇指捏中指、拇指捏无名指、拇指捏小指。
+
+**可绑定的鼠标动作**（按鼠标动作拆分）：
+
+| 类别 | 动作 | 触发方式 |
+|---|---|---|
+| 左键 | `左键（点击 / 按住拖拽）` | 手势满足即按下，保持手势时移动手掌可拖拽，手势结束松开（快速触发=单击） |
+| 右键 | `右键（单击）` | 手势成立时触发一次，需结束后再触发 |
+| 滚轮 | `滚轮（跟随手上下移动）`、`滚轮向上（按住连续滚）`、`滚轮向下（按住连续滚）` | 前者按手掌上下位移换算滚轮；后两者按住时按 `wheel_repeat_s` 间隔连续滚 |
+| 四向移动 | `鼠标上移`、`鼠标下移`、`鼠标左移`、`鼠标右移` | 保持手势期间按 `digital_speed × sensitivity` 像素/秒连续移动 |
+| 自由移动 | `跟随手掌移动（四向自由移动）` | 1-Euro 滤波后的相对（或绝对）指针移动 |
+
+默认映射（与 v0.1 行为一致）：拇指捏食指→左键、拇指捏中指→右键、V 字→滚轮（跟随手上下）、张开手掌→跟随手掌移动；握拳默认冻结，也可给它绑定任意动作（绑定了动作后不会再冻结）。同一手势可绑定多个动作（例如张开手掌同时 `鼠标上移` + `鼠标右移` = 斜向移动）。点击/右键/连续滚轮默认要连续 `press_frames` 帧确认，方向与跟随移动从第一帧立即生效；V 字滚轮用 `scroll_frames` 帧确认。配置保存在 `config.json`（已从仓库忽略，不入库）。
+
 常用参数：
 
 ```powershell
@@ -98,6 +131,9 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | `scroll_natural` | `true` | `true`：手向下移 = 自然触控板方向（内容跟着手向下）；`false` 反向 |
 | `freeze_fist` | `true` | 握拳冻结指针 |
 | `mirror` | `true` | 原始摄像头画面左右镜像（自拍镜像）；若你的摄像头驱动已镜像导致方向相反，设 `false` |
+| `gesture_map` | 默认 4 条 | 手势→鼠标动作映射数组，每项 `{"gesture","action","enabled"}`；由 GUI 编辑或手改 JSON |
+| `digital_speed` | `400` | 四向移动的基础速度（像素/秒，再乘 `sensitivity`）；GUI 可直接调 |
+| `wheel_repeat_s` | `0.12` | `wheel_up`/`wheel_down` 按住时自动重复间隔（秒） |
 | `capture_width/height/fps` | 640 / 480 / 30 | 采集参数；手势模型内部输入固定较小，640×480@30 延迟最低；想减少预览模糊可试 1280×720 |
 | `preview` / `dry_run` / `duration` | `true` / `false` / `0` | 预览窗 / 不注入真实鼠标 / 运行 N 秒后退出（用于基准测试） |
 
@@ -109,18 +145,20 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 
 | 测试 | 结果 |
 |---|---|
-| 单元测试（几何/手势状态机/滤波/配置/鼠标 dry-run） | **41 项全部通过**（`python -m unittest discover -s tests`） |
+| 单元测试（几何/手势状态机/滤波/配置/鼠标 dry-run/v0.2 映射、四向移动、连续滚轮、自定义手势） | **63 项全部通过**（`python -m unittest discover -s tests`） |
 | 离线模型单图检测（MediaPipe 官方示例图 `woman_hands.jpg`） | 检测到 `Left(0.94)`，五指伸直特征正确，推理约 29 ms（含首次） |
 | 真实摄像头 + 预览窗，dry-run 运行 20 s | 600 帧，**29.99 fps**，推理均值 **10.39 ms**、P95 **13.52 ms**、最大 22.7 ms；预览渲染无报错 |
-| 真实摄像头无预览，dry-run 运行 15 s（最终代码） | 452 帧 / 15.024 s，**30.08 fps**，推理均值 **10.43 ms**、P95 **12.65 ms**、最大 21.53 ms（启动约 7.5 s，不计入运行 FPS） |
+| 真实摄像头无预览，dry-run 运行 15 s | 452 帧 / 15.024 s，**30.08 fps**，推理均值 **10.43 ms**、P95 **12.65 ms**、最大 21.53 ms（启动约 7.5 s，不计入运行 FPS） |
 | 真实摄像头前出现真人手部的一次运行（dry-run + F8 测试） | 361 帧中 27 帧检测到手（7.5%）；引擎实际输出 `left_down=1, move=4, left_up=1`；F8 按下日志依次出现 `PAUSED (F8)` → `RESUMED (F8)` → `PAUSED (F8)`，暂停期间无任何动作 |
 | Windows 鼠标后端（VM 内真实注入） | 相对移动 `(+60.3,-25.7)` → 光标实际位移 `(+60,-25)`，反向恢复原位精确；`left_down` 按下状态被系统读到、`left_up` 后释放；右键按下/抬起完成 |
 | 真实摄像头画面下的人脸自动检测（eViacam 测试旁证） | 上游 Haar 级联在该 VM 画面上未命中；手部 MediaPipe 模型能正常检出（见上） |
+| **v0.2 GUI 实测**（win11test，pythonw 启动 `--gui`） | 三页签、滑杆、表格、按钮正常显示；表格中「添加为新映射：只伸食指 → 鼠标上移」并点保存，`config.json` 中确实出现 `point -> move_up`；点「保存并干跑测试」成功启动子进程 30.1 fps，日志中真实手部循环出现 `fist (freeze)`、`drag / left down`、`scroll`、`move up`（自定义映射生效）、`idle`；点「停止 (F9)」后子进程优雅退出，`exit_code=0`、30.1 fps、实测动作 `move=215, left_down=12, left_up=12, right_click=28` |
 
 **未验证 / 边界（如实说明）：**
 
 - 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 41 项单元测试覆盖。
 - 未测试 1280×720/1080p 采集下的本程序延迟（VM 直通链路只稳定给 640×480@30；MediaPipe 内部输入尺寸固定，预计推理耗时变化不大，主要增加取流/缩放开销）。
+- GUI 仅在 Windows 11 中文系统、Python 3.12.10、屏幕缩放 141% 的虚拟机上实测；更高分辨率/深色主题/多显示器布局未逐一验证。GUI 中文界面未做英文翻译。
 - 仅适配单摄像头、单手、单个主显示器；多显示器/高 DPI 缩放/多手尚未支持。绝对模式使用主屏物理像素。
 - 程序未签名、未打包 exe；需要 Python 3.10–3.13 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
 
@@ -136,12 +174,14 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 hands_control/
   __main__.py / cli.py     命令行入口与参数
   config.py                Settings 数据类、JSON 加载与校验
+  mappings.py              10 种手势、10 种鼠标动作的中文词表与 Mapping 数据类
   landmarks.py             21 点手部几何：掌心/指伸/捏合/归一化
   filters.py               1-Euro 自适应低通滤波器
-  gestures.py              触控板手势状态机（纯逻辑，可单测）
+  gestures.py              可配置映射的触控板手势状态机（纯逻辑，可单测）
   mouse.py                 Windows 鼠标注入 + DryRun 记录器
   tracker.py               MediaPipe HandLandmarker 封装（本地推理）
   app.py                   采集循环、预览绘制、热键、统计
+  gui.py                   Tkinter 控制台：参数/灵敏度/映射编辑/启动与停止
 models/hand_landmarker.task  MediaPipe 手部关键点模型
 tools/download_model.py     模型下载与 SHA-256 校验
 tests/                      41 项单元测试 + 合成手部关键点生成器
@@ -149,6 +189,7 @@ config.example.json         全量默认配置
 docs/RESEARCH.md            开源方案调研与取舍
 run_hands_control.cmd       启动真实控制
 run_dry_run.cmd             启动安全 dry-run
+run_gui.cmd                 启动图形控制台
 ```
 
 架构数据流：
@@ -158,7 +199,7 @@ run_dry_run.cmd             启动安全 dry-run
   → MediaPipe HandLandmarker（本机 CPU XNNPACK，约 9–12 ms/帧）
   → HandObservation（21 个归一化关键点）
   → extract_features（掌心位置、指伸、捏合比）
-  → GestureEngine（F8/状态机/1-Euro 滤波/速度增益）
+  → GestureEngine（读取 Settings.gesture_map；逐手势判定 → 逐动作语义）
   → Action(move / left_down / left_up / right_click / scroll / warp)
   → WindowsMouse（SetCursorPos 精确线性移动 + mouse_event 按键/滚轮；或 DryRunMouse）
 ```
@@ -171,7 +212,7 @@ run_dry_run.cmd             启动安全 dry-run
 .venv\Scripts\python -m unittest discover -s tests -v
 ```
 
-不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标。
+不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、单图/摄像头/命令测试共 63 项。
 
 真实模型/摄像头自检：
 
@@ -182,8 +223,9 @@ python -m hands_control --dry-run --no-preview --duration 10 --log-interval 2
 
 ## 八、路线图
 
-- **v0.2**：手势参数自校准向导（引导捏合 3 秒自动算阈值）、托盘图标、打包独立 exe（PyInstaller）、横向滚动/缩放。
-- **v0.3**：头部姿态备用输入（复用本仓库同一套状态机与滤波，接 MediaPipe Face Landmarker 或 eViacam 风格光流）；多显示器与 DPI 适配；每应用配置。
+- **v0.2（已完成）**：Tkinter GUI 控制台、灵敏度滑杆、自定义手势→鼠标动作映射（左键/右键/滚轮/四向移动/跟随手掌）、配置保存与一键干跑/启动/停止。
+- **v0.3**：手势参数自校准向导（引导捏合 3 秒自动算阈值）、托盘图标、打包独立 exe（PyInstaller）、横向滚动/缩放、映射方案切换。
+- **v0.4**：头部姿态备用输入（复用本仓库同一套状态机与滤波，接 MediaPipe Face Landmarker 或 eViacam 风格光流）；多显示器与 DPI 适配；每应用配置。
 - **视线**：评估接入 EyeGestures 做「看向哪里 → 指针候选位置」，与手势点击/滚动组合；需先解决 GPL-3.0 许可边界与标定体验（见 `docs/RESEARCH.md`）。
 - **更深的手势**：双手捏合缩放、OK 手势确认、自定义手势录制。
 
