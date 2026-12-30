@@ -59,17 +59,47 @@ def _key_down(vk: int) -> bool:
 def _open_camera(cfg: Settings):
     import cv2
 
+    last_error = ""
+
+    def try_winrt():
+        nonlocal last_error
+        if sys.platform != "win32":
+            return None
+        from .winrt_camera import WinRTCamera, default_helper_path
+
+        helper = default_helper_path(PACKAGE_ROOT)
+        if not helper.is_file():
+            last_error += f"; WinRT fallback unavailable (missing {helper})"
+            return None
+        try:
+            cam = WinRTCamera(helper, width=cfg.capture_width, height=cfg.capture_height, fps=cfg.capture_fps)
+            ok, frame = cam.read()
+            if ok and frame is not None:
+                return cam, frame
+            detail = cam._failure_message("WinRT helper produced no frame")
+            cam.release()
+            last_error += f"; {detail}"
+        except Exception as e:
+            last_error += f"; WinRT fallback failed: {e}"
+        return None
+
+    # Explicit WinRT request goes straight to the helper.
+    if cfg.backend == "winrt":
+        opened = try_winrt()
+        if opened is not None:
+            return opened
+        raise RuntimeError("could not open camera: " + (last_error or "WinRT helper failed"))
+
     table = {
         "dshow": [cv2.CAP_DSHOW],
         "msmf": [cv2.CAP_MSMF],
         "auto": [cv2.CAP_DSHOW, cv2.CAP_MSMF],
     }
-    last_error = ""
     for backend in table[cfg.backend]:
         cap = cv2.VideoCapture(int(cfg.camera_index), backend)
         if not cap.isOpened():
             cap.release()
-            last_error = f"backend {backend}: cannot open camera index {cfg.camera_index}"
+            last_error += f"; backend {backend}: cannot open camera index {cfg.camera_index}"
             continue
         if cfg.fourcc == "MJPG":
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -90,9 +120,17 @@ def _open_camera(cfg: Settings):
             except Exception:
                 pass
             return cap, frame
-        last_error = f"backend {backend}: opened but no frame received"
+        last_error += f"; backend {backend}: opened but no frame received"
         cap.release()
-    raise RuntimeError("could not open camera: " + (last_error or "unknown error"))
+
+    # OpenCV failed. On Windows, fall back to the WinRT MediaCapture helper:
+    # some webcam drivers (e.g. with OBS Virtual Camera also installed) refuse
+    # DirectShow/MSMF index capture but still stream through WinRT.
+    print(f"[hands_control] OpenCV camera capture failed ({last_error.lstrip('; ')}); trying WinRT fallback", flush=True)
+    opened = try_winrt()
+    if opened is not None:
+        return opened
+    raise RuntimeError("could not open camera" + (last_error or ": unknown error"))
 
 
 def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = ""):
@@ -204,7 +242,7 @@ def run(cfg: Settings) -> Dict[str, object]:
         startup_s = t_start - t_open0
         print(
             f"[hands_control] camera opened: capture {cfg.width_actual}x{cfg.height_actual} @ {cap.get(cv2.CAP_PROP_FPS):.1f} fps requested {cfg.capture_fps}, "
-            f"backend={cfg.backend}, fourcc={cfg.fourcc} (startup {startup_s:.1f}s incl. model load + camera negotiation)",
+            f"backend={getattr(cap, 'backend_name', cfg.backend)}, fourcc={cfg.fourcc} (startup {startup_s:.1f}s incl. model load + camera negotiation)",
             flush=True,
         )
         print(

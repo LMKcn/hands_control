@@ -48,6 +48,9 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings(fourcc="H264").validate()
 
+    def test_winrt_backend_is_accepted(self):
+        self.assertEqual(Settings(backend="winrt").validate().backend, "winrt")
+
     def test_clamping(self):
         s = Settings(capture_width=10, capture_height=99999, press_frames=0).validate()
         self.assertGreaterEqual(s.capture_width, 160)
@@ -94,5 +97,25 @@ class CliTests(unittest.TestCase):
             self.assertEqual(main(["--config", str(p)]), 2)
 
 
+class WinRTStagingTests(unittest.TestCase):
+    def test_stage_helper_copies_outside_workspace_to_localappdata(self):
+        from hands_control import winrt_camera
+
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as local_dir:
+            src = Path(src_dir) / "winrt_camera.exe"
+            src.write_bytes(b"MZ-fake-helper-bytes")
+            old = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = local_dir
+            try:
+                staged = winrt_camera._stage_helper(src)
+                self.assertEqual(staged, Path(local_dir) / "hands_control" / "bin" / "winrt_camera.exe")
+                self.assertEqual(staged.read_bytes(), b"MZ-fake-helper-bytes")
+                # second call keeps the same destination
+                self.assertEqual(winrt_camera._stage_helper(src), staged)
+            finally:
+                if old is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = old
 if __name__ == "__main__":
     unittest.main()

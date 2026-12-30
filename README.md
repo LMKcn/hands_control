@@ -2,7 +2,7 @@
 
 用摄像头把 Windows 变成一块「隔空触控板」：**手势在空气里移动、左键点击/拖拽、右键、上下滚动鼠标指针**。画面全部在本机处理，不上传云端。
 
-- 当前版本：**v0.2.0（GUI + 自定义手势映射，2026-12-30）**
+- 当前版本：**v0.2.1（GUI + 自定义手势映射 + 主机运行环境/采集修复，2026-12-31）**
 - 平台：Windows 10 / 11 x64
 - 技术栈：Python 3.12 + MediaPipe Tasks `HandLandmarker` 1.5.0（本地 CPU 推理）+ OpenCV 取流
 - 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）
@@ -46,36 +46,37 @@
 
 ## 三、快速开始
 
-前置：Windows 10/11 x64，Python 3.12（本项目在 **3.12.10** 上开发测试；其他 3.10–3.13 版本未逐一实测），一个能出 640×480@30 的摄像头。
+前置：Windows 10/11 x64，Python 3.12+（在 **3.12.10** 虚拟机和 **3.15.3** 主机上实测），一个能出 640×480@30 的摄像头。
 
 ```powershell
-# 在仓库根目录
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python tools\download_model.py   # 模型已随仓库提供；删了才需要重新下载
+# 在仓库根目录：一键创建运行时并安装依赖（运行时建在 %LOCALAPPDATA%\hands_control\venv）
+setup_runtime.cmd
+# 或者手动：
+python -m venv "$env:LOCALAPPDATA\hands_control\venv"
+& "$env:LOCALAPPDATA\hands_control\venv\Scripts\python.exe" -m pip install -r requirements.txt
+# 模型 models/hand_landmarker.task 已随仓库提供，删了才需要：python tools\download_model.py
 ```
 
 先安全试跑（只记录动作，**不会动真实鼠标**）：
 
 ```powershell
-.venv\Scripts\python -m hands_control --dry-run --verbose
-# 或双击 run_dry_run.cmd
+# 或双击 run_dry_run.cmd（自动优先使用 %LOCALAPPDATA%\hands_control\venv）
 ```
 
 确认预览窗里手势识别正常后，再真实控制：
 
 ```powershell
-.venv\Scripts\python -m hands_control
 # 或双击 run_hands_control.cmd
 ```
 
 启动时摄像头协商约几秒。预览窗显示当前状态、FPS 和推理耗时。**第一次使用请先把手放在摄像头前确认能识别，按 F8 可随时暂停。**
 
+> 下文命令行示例里的 `python` 指已安装依赖的运行时；主机上可用 `& "$env:LOCALAPPDATA\hands_control\venv\Scripts\python.exe" -m hands_control ...` 代替，或直接双击对应 `.cmd`。
+
 ### 图形界面（推荐日常使用）
 
 ```powershell
-.venv\Scripts\python -m hands_control --gui
-# 或双击 run_gui.cmd（无控制台窗口）
+# 或双击 run_gui.cmd（无控制台窗口，自动优先使用 %LOCALAPPDATA%\hands_control\venv）
 ```
 
 GUI 有三个页签，底部是保存与运行按钮，修改值后点「保存配置」或直接点启动按钮（会自动保存到项目根目录 `config.json`）：
@@ -84,7 +85,7 @@ GUI 有三个页签，底部是保存与运行按钮，修改值后点「保存�
 |---|---|
 | **控制与灵敏度** | 指针相对/绝对模式；灵敏度、加速度、静止平滑 `min_cutoff`、快速跟手 `beta`、四向移动速度；滚轮速度与自然方向、捏合按下/松开阈值、捏合确认帧数、滚轮连续间隔；镜像、握拳冻结、启动即启用、实时预览、仅试运行等开关 |
 | **手势 → 鼠标动作** | 表格列出当前映射；选中一行可载入下方编辑，或直接点「添加为新映射」/「更新选中」/「删除选中」/「恢复默认映射」。下拉框提供 10 种手势与 10 种鼠标动作（见下） |
-| **摄像头与高级** | 摄像头编号/分辨率/帧率/后端/像素格式、模型路径浏览、手部检测/跟踪置信度、绝对模式边缘留空、V 字进入滚轮确认帧数、状态日志间隔、逻辑屏宽高、verbose |
+| **摄像头与高级** | 摄像头编号/分辨率/帧率/后端（dshow / msmf / auto / winrt）/像素格式、模型路径浏览、手部检测/跟踪置信度、绝对模式边缘留空、V 字进入滚轮确认帧数、状态日志间隔、逻辑屏宽高、verbose |
 
 底部按钮：`保存配置`、`另存为…`、`恢复默认参数`；右侧 `保存并启动控制`（真实鼠标）、`保存并干跑测试`（加 `--dry-run`，不碰真实鼠标）、`暂停 / 恢复 (F8)`、`停止 (F9)`。启动后控制进程在独立子进程运行，日志写入项目根目录 `hands_control-run.log`；GUI 状态栏显示 PID 与退出码。点击停止会发送 F9 让控制进程优雅退出并松开所有按住的按键。
 
@@ -145,7 +146,7 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 
 | 测试 | 结果 |
 |---|---|
-| 单元测试（几何/手势状态机/滤波/配置/鼠标 dry-run/v0.2 映射、四向移动、连续滚轮、自定义手势） | **63 项全部通过**（`python -m unittest discover -s tests`） |
+| 单元测试（几何/手势状态机/滤波/配置/鼠标 dry-run/v0.2 映射、四向移动、连续滚轮、自定义手势/WinRT 暂存） | **65 项全部通过**（主机 Python 3.15.3；VM 3.12.10 通过 v0.2.0 的 63 项核心测试，2 项 WinRT 暂存路径测试针对主机环境） |
 | 离线模型单图检测（MediaPipe 官方示例图 `woman_hands.jpg`） | 检测到 `Left(0.94)`，五指伸直特征正确，推理约 29 ms（含首次） |
 | 真实摄像头 + 预览窗，dry-run 运行 20 s | 600 帧，**29.99 fps**，推理均值 **10.39 ms**、P95 **13.52 ms**、最大 22.7 ms；预览渲染无报错 |
 | 真实摄像头无预览，dry-run 运行 15 s | 452 帧 / 15.024 s，**30.08 fps**，推理均值 **10.43 ms**、P95 **12.65 ms**、最大 21.53 ms（启动约 7.5 s，不计入运行 FPS） |
@@ -153,14 +154,23 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | Windows 鼠标后端（VM 内真实注入） | 相对移动 `(+60.3,-25.7)` → 光标实际位移 `(+60,-25)`，反向恢复原位精确；`left_down` 按下状态被系统读到、`left_up` 后释放；右键按下/抬起完成 |
 | 真实摄像头画面下的人脸自动检测（eViacam 测试旁证） | 上游 Haar 级联在该 VM 画面上未命中；手部 MediaPipe 模型能正常检出（见上） |
 | **v0.2 GUI 实测**（win11test，pythonw 启动 `--gui`） | 三页签、滑杆、表格、按钮正常显示；表格中「添加为新映射：只伸食指 → 鼠标上移」并点保存，`config.json` 中确实出现 `point -> move_up`；点「保存并干跑测试」成功启动子进程 30.1 fps，日志中真实手部循环出现 `fist (freeze)`、`drag / left down`、`scroll`、`move up`（自定义映射生效）、`idle`；点「停止 (F9)」后子进程优雅退出，`exit_code=0`、30.1 fps、实测动作 `move=215, left_down=12, left_up=12, right_click=28` |
+| **v0.2.1 主机实测**（Windows 11，Python 3.15.3，`%LOCALAPPDATA%\hands_control\venv`） | `run_gui.cmd` 指向的外部 venv 为 Medium 完整性；默认 `dshow` 经 OpenCV 5.1 打开 Integrated Camera：280 帧 / 10.001 s，28.0 fps，推理均值 24.96 ms、P95 51.28 ms、exit 0；强制 `--backend winrt`（tools/bin/winrt_camera.exe 复制到 `%LOCALAPPDATA%\hands_control\bin` 后运行）：212 帧 / 8.024 s，26.42 fps，推理均值 17.57 ms、P95 19.18 ms、exit 0；两者 dry-run 正常退出 |
+| **v0.2.1 GUI 真人实测**（主机，从 `run_gui.cmd` 点「保存并启动控制」） | 子进程使用外部 venv 的 `python.exe -m hands_control --config config.json --real`；运行日志持续 **29.8–29.9 fps**、手部检出约 82%，状态出现 `move`、`idle`、`right pinch`、`fist (freeze)`，动作日志出现 `move`、`right_click`、`left_down`、`left_up`、`scroll`；无返回码 1 |
 
 **未验证 / 边界（如实说明）：**
 
-- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 41 项单元测试覆盖。
+- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 65 项单元测试覆盖。
 - 未测试 1280×720/1080p 采集下的本程序延迟（VM 直通链路只稳定给 640×480@30；MediaPipe 内部输入尺寸固定，预计推理耗时变化不大，主要增加取流/缩放开销）。
-- GUI 仅在 Windows 11 中文系统、Python 3.12.10、屏幕缩放 141% 的虚拟机上实测；更高分辨率/深色主题/多显示器布局未逐一验证。GUI 中文界面未做英文翻译。
+- GUI 在 Windows 11 中文系统上实测（VM：Python 3.12.10、141% 缩放；主机：Python 3.15.3）；更高分辨率/深色主题/多显示器布局未逐一验证。GUI 中文界面未做英文翻译。主机 GUI 实际窗口由 LMK 本人上手验收。
 - 仅适配单摄像头、单手、单个主显示器；多显示器/高 DPI 缩放/多手尚未支持。绝对模式使用主屏物理像素。
-- 程序未签名、未打包 exe；需要 Python 3.10–3.13 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
+- 程序未签名、未打包 exe；需要 Python 3.12+ 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
+
+### v0.2.1 修复：主机上 GUI 启动返回码 1 / 摄像头打不开
+
+1. **直接原因**：主机只有 Python 3.15.3，没有安装项目依赖，也没有可用 venv。GUI 的 `保存并干跑测试` / `保存并启动控制` 会用同一个 Python 启动控制子进程，于是立即报 `hands_control: error: No module named 'mediapipe'` 并返回 1。现在主机外部运行时 `%LOCALAPPDATA%\hands_control\venv` 已安装全部依赖；GUI 的 `_child_python()` 会优先选择它，`run_*.cmd` 也优先使用它；启动失败时状态栏会显示日志最后一行错误（不再只有返回码）。
+2. **第二个坑（本机特有）**：工作区目录带 **Low 强制完整性标签**，在目录里创建的 `.venv\Scripts\python.exe` 以及 `tools\bin\winrt_camera.exe` 都会以 Low 完整性运行，Windows 摄像头隐私策略会拒绝访问（OpenCV 报 `backend generally available but can't be used to capture by index`，WinRT 报 `0x80070005` / `C00DABE0`）。因此运行时 venv 放在 `%LOCALAPPDATA%\hands_control\venv`（`setup_runtime.cmd` 可重建），WinRT helper 启动前也会被复制到 `%LOCALAPPDATA%\hands_control\bin\winrt_camera.exe` 再运行。若自己在其他机器克隆仓库到普通目录，`.venv` 放仓库内也正常。
+3. **采集兜底**：默认仍按 `dshow`/`msmf`/`auto` 用 OpenCV；若 OpenCV 打不开摄像头，Windows 上会自动尝试 `tools/bin/winrt_camera.exe`（WinRT MediaCapture + MediaFrameReader，C++/WinRT，约 191 KB，源码 `tools/winrt_camera.cpp`），也可在配置/GUI 后端显式选 `winrt`。无网络、无 Python 额外依赖。
+4. **排查顺序**：看项目根目录 `hands_control-run.log`；`No module named ...` → 运行 `setup_runtime.cmd`；`cannot open camera` → 确认没有其他程序占用摄像头，或在 GUI「摄像头与高级」把后端切到 `winrt` / `auto`；仍不行把日志最后几行发我。
 
 ## 五、隐私与本地处理
 
@@ -182,11 +192,15 @@ hands_control/
   tracker.py               MediaPipe HandLandmarker 封装（本地推理）
   app.py                   采集循环、预览绘制、热键、统计
   gui.py                   Tkinter 控制台：参数/灵敏度/映射编辑/启动与停止
+  winrt_camera.py          WinRT helper 的子进程封装（OpenCV 采集失败时的备用摄像头通道）
 models/hand_landmarker.task  MediaPipe 手部关键点模型
 tools/download_model.py     模型下载与 SHA-256 校验
-tests/                      41 项单元测试 + 合成手部关键点生成器
+tools/winrt_camera.cpp      WinRT MediaCapture 采集 helper 源码（C++/WinRT）
+tools/bin/winrt_camera.exe  预编译 helper（x64，约 191 KB；运行时复制到 %LOCALAPPDATA%\hands_control\bin）
+tests/                      65 项单元测试 + 合成手部关键点生成器
 config.example.json         全量默认配置
 docs/RESEARCH.md            开源方案调研与取舍
+setup_runtime.cmd           在 %LOCALAPPDATA%\hands_control\venv 创建/更新运行时并安装依赖
 run_hands_control.cmd       启动真实控制
 run_dry_run.cmd             启动安全 dry-run
 run_gui.cmd                 启动图形控制台
@@ -195,7 +209,7 @@ run_gui.cmd                 启动图形控制台
 架构数据流：
 
 ```
-摄像头帧 (OpenCV/DirectShow, 640x480@30)
+摄像头帧 (OpenCV/DirectShow 640x480@30；失败时自动切 WinRT helper 640x480@30)
   → MediaPipe HandLandmarker（本机 CPU XNNPACK，约 9–12 ms/帧）
   → HandObservation（21 个归一化关键点）
   → extract_features（掌心位置、指伸、捏合比）
@@ -209,7 +223,7 @@ run_gui.cmd                 启动图形控制台
 ## 七、测试
 
 ```powershell
-.venv\Scripts\python -m unittest discover -s tests -v
+& "$env:LOCALAPPDATA\hands_control\venv\Scripts\python.exe" -m unittest discover -s tests -v
 ```
 
 不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、单图/摄像头/命令测试共 63 项。

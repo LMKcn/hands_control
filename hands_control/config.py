@@ -16,7 +16,7 @@ class Settings:
     capture_width: int = 640
     capture_height: int = 480
     capture_fps: int = 30
-    backend: str = "dshow"            # dshow | msmf | auto
+    backend: str = "dshow"            # dshow | msmf | auto | winrt
     fourcc: str = "MJPG"              # MJPG | YUY2 | auto
 
     # ---- model ------------------------------------------------------------
@@ -70,8 +70,8 @@ class Settings:
 
     def validate(self) -> "Settings":
         self.backend = str(self.backend).lower()
-        if self.backend not in ("dshow", "msmf", "auto"):
-            raise ValueError("backend must be dshow, msmf or auto")
+        if self.backend not in ("dshow", "msmf", "auto", "winrt"):
+            raise ValueError("backend must be dshow, msmf, auto or winrt")
         self.fourcc = str(self.fourcc).upper()
         if self.fourcc not in ("MJPG", "YUY2", "AUTO"):
             raise ValueError("fourcc must be MJPG, YUY2 or auto")

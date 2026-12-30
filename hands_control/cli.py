@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--width", type=int, help="requested capture width")
     g.add_argument("--height", type=int, help="requested capture height")
     g.add_argument("--fps", type=int, help="requested capture frame rate")
-    g.add_argument("--backend", choices=["dshow", "msmf", "auto"], help="capture backend")
+    g.add_argument("--backend", choices=["dshow", "msmf", "auto", "winrt"], help="capture backend (winrt = Windows MediaCapture helper; also used as automatic fallback)")
     g.add_argument("--fourcc", choices=["MJPG", "YUY2", "auto"], help="pixel format to request")
     g = p.add_argument_group("model / offline test")
     g.add_argument("--model", help="path to hand_landmarker.task")

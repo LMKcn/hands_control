@@ -275,7 +275,7 @@ class HandsControlGUI:
         ttk.Label(cam, text="采集后端").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=4)
         backend_var = tk.StringVar(value=self.settings.backend)
         self._vars["backend"] = backend_var
-        ttk.Combobox(cam, textvariable=backend_var, state="readonly", values=["dshow", "msmf", "auto"], width=10).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        ttk.Combobox(cam, textvariable=backend_var, state="readonly", values=["dshow", "msmf", "auto", "winrt"], width=10).grid(row=r, column=1, sticky="w", padx=4, pady=4)
         r += 1
         ttk.Label(cam, text="像素格式").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=4)
         fourcc_var = tk.StringVar(value=self.settings.fourcc)
@@ -522,7 +522,8 @@ class HandsControlGUI:
         cfg_path = self._save_config(quiet=True)
         if cfg_path is None:
             return
-        args = [sys.executable, "-m", "hands_control", "--config", str(cfg_path), "--dry-run" if dry_run else "--real"]
+        child_python = self._child_python()
+        args = [child_python, "-m", "hands_control", "--config", str(cfg_path), "--dry-run" if dry_run else "--real"]
         try:
             self._log_file = open(RUN_LOG, "w", encoding="utf-8")
             env = os.environ.copy()
@@ -540,6 +541,28 @@ class HandsControlGUI:
         self._set_running_ui(True)
         self.root.after(350, self._poll_proc)
 
+    @staticmethod
+    def _child_python() -> str:
+        """Pick a Python interpreter that can import mediapipe/cv2.
+
+        Prefer the installed runtime under %LOCALAPPDATA%\\hands_control\\venv
+        (normal integrity, usable from Low-integrity workspaces), then a
+        project .venv, then the interpreter running the GUI itself.
+        """
+        candidates = []
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            candidates.append(Path(local) / "hands_control" / "venv" / "Scripts" / "python.exe")
+        candidates.append(ROOT / ".venv" / "Scripts" / "python.exe")
+        candidates.append(ROOT / ".venv" / "bin" / "python")
+        for p in candidates:
+            try:
+                if p.is_file():
+                    return str(p)
+            except OSError:
+                pass
+        return sys.executable
+
     def _poll_proc(self) -> None:
         p = self.proc
         if p is None:
@@ -556,7 +579,17 @@ class HandsControlGUI:
             except Exception:
                 pass
             self._log_file = None
-        self.status_var.set(f"控制进程已结束（返回码 {rc}）。日志：{RUN_LOG}")
+        if rc == 0:
+            self.status_var.set(f"控制进程已结束（返回码 0）。日志：{RUN_LOG}")
+        else:
+            detail = ""
+            try:
+                lines = [ln.strip() for ln in RUN_LOG.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                if lines:
+                    detail = lines[-1][:240]
+            except Exception:
+                pass
+            self.status_var.set(f"控制进程已结束（返回码 {rc}）：{detail or '详见日志'}。日志：{RUN_LOG}")
 
     def _pause_resume(self) -> None:
         if not self._running():
