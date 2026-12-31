@@ -30,6 +30,7 @@ it deterministic and unit-testable with synthetic landmarks.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -39,6 +40,12 @@ from .landmarks import HandFeatures, HandObservation, extract_features
 from .mappings import MOTION_ACTIONS
 
 WHEEL_DELTA = 120.0
+PINCH_RATIO_ATTR = {
+    "pinch_index": "pinch_index",
+    "pinch_middle": "pinch_middle",
+    "pinch_ring": "pinch_ring",
+    "pinch_pinky": "pinch_pinky",
+}
 
 
 @dataclass(frozen=True)
@@ -57,11 +64,24 @@ class _MappingState:
     next_fire: float = 0.0
 
 
+@dataclass
+class _PendingLeft:
+    """A left pinch waiting to be classified as a quick tap or a drag."""
+
+    start_t: float
+    anchor_x: float
+    anchor_y: float
+    gesture: str
+    frames: int = 1
+    min_ratio: float = float("inf")
+
+
 class GestureEngine:
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
         self.enabled: bool = bool(cfg.start_enabled)
         self.left_down: bool = False
+        self._pending: Optional[_PendingLeft] = None
         self.in_scroll: bool = False
         self.scroll_accum: float = 0.0
         self.features: Optional[HandFeatures] = None
@@ -89,6 +109,7 @@ class GestureEngine:
             st.count = 0
             st.next_fire = 0.0
         self._pinched = None
+        self._pending = None
         self.in_scroll = False
         self.scroll_accum = 0.0
         self._prev_scroll_y = None
@@ -172,7 +193,7 @@ class GestureEngine:
             "pinch_pinky": pinched == "pinky",
         }
 
-    def _need_frames(self, mapping) -> int:
+    def _need_frames(self, mapping, f: HandFeatures) -> int:
         cfg = self.cfg
         # Continuous pointer motion starts on the first frame (the follow
         # filter also establishes its baseline on the first frame).
@@ -181,6 +202,12 @@ class GestureEngine:
         # Wheel-follow is the V-sign style motion wheel: use its own debounce.
         if mapping.action == "wheel_follow":
             return max(1, int(cfg.scroll_frames))
+        # A strong pinch is accepted from a single frame: this is the fast-tap
+        # path that catches very quick pinches at 30 fps.
+        if mapping.action in ("left_button", "right_button") and mapping.gesture in PINCH_RATIO_ATTR:
+            ratio = getattr(f, PINCH_RATIO_ATTR[mapping.gesture])
+            if ratio <= cfg.pinch_fast_on:
+                return 1
         # Buttons and auto-repeat wheel require confirmation frames.
         return max(1, int(cfg.press_frames))
 
@@ -194,6 +221,8 @@ class GestureEngine:
             return "scroll"
         if self.left_down:
             return "drag / left down"
+        if self._pending is not None:
+            return "pinch (tap/drag)"
         active = [st.mapping.action for st in self._states if st.active]
         if "right_button" in active:
             return "right pinch"
@@ -236,7 +265,7 @@ class GestureEngine:
             self.features = None
             return actions
 
-        f = extract_features(observation.points, observation.aspect)
+        f = extract_features(observation.points, observation.aspect, observation.world_points)
         self.features = f
 
         # per-frame dt for continuous directional actions
@@ -256,7 +285,7 @@ class GestureEngine:
         for st in self._states:
             m = st.mapping
             r = bool(m.enabled) and bool(raw.get(m.gesture, False))
-            need = self._need_frames(m)
+            need = self._need_frames(m, f)
             activated = deactivated = False
             if not st.active:
                 if r:
@@ -274,7 +303,8 @@ class GestureEngine:
                     deactivated = True
             layers.append((st, activated, deactivated))
 
-        left_wanted = any(st.active and st.mapping.action == "left_button" for st in self._states)
+        left_mapping = next((st.mapping for st in self._states if st.active and st.mapping.action == "left_button"), None)
+        left_wanted = left_mapping is not None
         right_active = any(st.active and st.mapping.action == "right_button" for st in self._states)
 
         # ---- buttons ---------------------------------------------------------
@@ -284,12 +314,15 @@ class GestureEngine:
                 actions.append(Action("right_click"))
                 right_fired = True
 
-        if left_wanted and not self.left_down:
-            actions.append(Action("left_down"))
-            self.left_down = True
-        elif not left_wanted and self.left_down:
-            actions.append(Action("left_up"))
-            self.left_down = False
+        if cfg.tap_drag:
+            self._update_left_tap_drag(t, f, left_wanted, left_mapping, actions)
+        else:
+            if left_wanted and not self.left_down:
+                actions.append(Action("left_down"))
+                self.left_down = True
+            elif not left_wanted and self.left_down:
+                actions.append(Action("left_up"))
+                self.left_down = False
 
         # ---- wheel that follows vertical hand motion -------------------------
         wheel_follow_now = any(st.active and st.mapping.action == "wheel_follow" for st in self._states)
@@ -382,6 +415,62 @@ class GestureEngine:
         if abs(dx_px) >= 0.01 or abs(dy_px) >= 0.01:
             actions.append(Action("move", dx=dx_px, dy=dy_px))
         return actions
+
+    def _update_left_tap_drag(self, t: float, f: HandFeatures, left_wanted: bool, left_mapping, actions: List[Action]) -> None:
+        """Left button: short pinch = click on release; hold or move = drag.
+
+        v0.1 pressed the left button the instant a pinch was detected, so a
+        transient/weak pinch became an accidental drag or click. Now a pinch
+        first enters a pending state:
+          * released quickly -> click (only if the pinch actually got strong
+            enough, i.e. reached pinch_commit_on; grazing the entry threshold
+            is ignored);
+          * held for drag_hold_s, or moved >= drag_move_px while pinched for at
+            least 2 frames -> left button goes down and dragging starts.
+        """
+        cfg = self.cfg
+        if self.left_down:
+            if not left_wanted:
+                actions.append(Action("left_up"))
+                self.left_down = False
+            return
+
+        if left_wanted:
+            if self._pending is None:
+                gesture = left_mapping.gesture if left_mapping is not None else ""
+                ratio = getattr(f, PINCH_RATIO_ATTR[gesture], float("inf")) if gesture in PINCH_RATIO_ATTR else 0.0
+                self._pending = _PendingLeft(start_t=t, anchor_x=f.palm_x, anchor_y=f.palm_y, gesture=gesture, frames=1, min_ratio=ratio)
+                return
+            p = self._pending
+            p.frames += 1
+            if p.gesture in PINCH_RATIO_ATTR:
+                p.min_ratio = min(p.min_ratio, getattr(f, PINCH_RATIO_ATTR[p.gesture]))
+            dx_px = (f.palm_x - p.anchor_x) * cfg.screen_width * cfg.sensitivity
+            dy_px = (f.palm_y - p.anchor_y) * cfg.screen_height * cfg.sensitivity
+            if cfg.mirror:
+                dx_px = -dx_px
+            moved = math.hypot(dx_px, dy_px)
+            held = (t - p.start_t) >= cfg.drag_hold_s
+            moved_enough = p.frames >= 2 and moved >= cfg.drag_move_px
+            if held or moved_enough:
+                self.left_down = True
+                self._pending = None
+                self._reset_motion()
+                actions.append(Action("left_down"))
+                if moved_enough and not held and cfg.mode == "relative":
+                    actions.append(Action("move", dx=dx_px, dy=dy_px))
+            return
+
+        if self._pending is not None:
+            p = self._pending
+            self._pending = None
+            commit = True
+            if p.gesture in PINCH_RATIO_ATTR:
+                on_thr = cfg.right_pinch_on if p.gesture == "pinch_middle" else cfg.pinch_on
+                commit = p.min_ratio <= min(cfg.pinch_commit_on, on_thr)
+            if commit:
+                actions.append(Action("left_down"))
+                actions.append(Action("left_up"))
 
     def _move_absolute(self, actions: List[Action], fx: float, fy: float) -> List[Action]:
         cfg = self.cfg

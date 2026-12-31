@@ -38,10 +38,15 @@ class Settings:
     freeze_fist: bool = True          # closed fist lifts the virtual finger off the touchpad
 
     # ---- gesture thresholds ----------------------------------------------
-    pinch_on: float = 0.35            # thumb-index ratio below this = pressed
-    pinch_off: float = 0.55           # above this = released (hysteresis)
-    right_pinch_on: float = 0.35      # thumb-middle ratio below this = right pinch
-    right_pinch_off: float = 0.55
+    pinch_on: float = 0.30            # thumb-index ratio below this = pinch candidate
+    pinch_off: float = 0.50           # above this = released (hysteresis)
+    right_pinch_on: float = 0.30      # thumb-middle ratio below this = right pinch
+    right_pinch_off: float = 0.50
+    pinch_fast_on: float = 0.22       # strong pinch accepted in a single frame (fast tap) and required to commit a short tap
+    pinch_commit_on: float = 0.26     # a short pinch must reach at least this depth to become a click
+    tap_drag: bool = True             # left_button: short pinch = click on release, hold/move = drag
+    drag_hold_s: float = 0.22         # hold pinch this long to start dragging
+    drag_move_px: float = 18.0        # or move the palm this many screen px while pinched to start dragging
     press_frames: int = 2             # consecutive frames to confirm a pinch
     scroll_frames: int = 2            # consecutive V-sign frames to enter scroll
     scroll_gain: float = 12.0         # wheel notches per full frame height of hand travel
@@ -86,6 +91,10 @@ class Settings:
             raise ValueError("require 0 < pinch_on <= pinch_off")
         if not (0.0 < self.right_pinch_on <= self.right_pinch_off):
             raise ValueError("require 0 < right_pinch_on <= right_pinch_off")
+        self.pinch_fast_on = float(max(0.02, min(0.45, self.pinch_fast_on)))
+        self.pinch_commit_on = float(max(self.pinch_fast_on, min(0.55, self.pinch_commit_on)))
+        self.drag_hold_s = float(max(0.02, min(2.0, self.drag_hold_s)))
+        self.drag_move_px = float(max(1.0, min(200.0, self.drag_move_px)))
         self.press_frames = int(max(1, self.press_frames))
         self.scroll_frames = int(max(1, self.scroll_frames))
         self.sensitivity = float(max(0.05, self.sensitivity))

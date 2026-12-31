@@ -52,6 +52,44 @@ class LandmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HandObservation(points=[(0.0, 0.0)] * 5)
 
+    def test_world_landmarks_drive_pinch_ratio(self):
+        world = [(0.0, 0.0, 0.1)] * 21
+        world[0] = (0.0, 0.0, 0.0)       # wrist
+        world[9] = (0.0, 0.08, 0.0)      # middle MCP -> palm size 0.08 m
+        world[4] = (0.01, 0.07, 0.0)     # thumb tip
+        world[8] = (0.02, 0.07, 0.0)     # index tip, 1 cm from thumb tip -> ratio 0.125
+        world[12] = (0.0, 0.13, 0.0)
+        world[16] = (0.03, 0.12, 0.0)
+        world[20] = (0.05, 0.11, 0.0)
+        pts = make_hand()  # 2D pose is an open hand (pinch > 0.8)
+        f2 = extract_features(pts, ASPECT)
+        f3 = extract_features(pts, ASPECT, world)
+        self.assertFalse(f2.world)
+        self.assertTrue(f3.world)
+        self.assertGreater(f2.pinch_index, 0.8)
+        self.assertAlmostEqual(f3.pinch_index, 0.125, places=3)
+
+    def test_world_landmarks_drive_finger_extension(self):
+        world = [(0.0, 0.0, 0.1)] * 21
+        world[0] = (0.0, 0.0, 0.0)
+        world[9] = (0.0, 0.08, 0.0)
+        world[5] = (0.02, 0.07, 0.0)     # index MCP
+        world[6] = (0.015, 0.035, 0.0)   # index PIP
+        world[8] = (0.010, 0.020, 0.0)   # index tip folded toward wrist
+        f2 = extract_features(make_hand(), ASPECT)
+        f3 = extract_features(make_hand(), ASPECT, world)
+        self.assertTrue(f2.extended["index"])
+        self.assertFalse(f3.extended["index"])
+
+    def test_invalid_world_landmarks_fall_back_to_2d(self):
+        pts = make_hand()
+        f2 = extract_features(pts, ASPECT)
+        f_zero = extract_features(pts, ASPECT, [(0.0, 0.0, 0.0)] * 21)
+        self.assertFalse(f_zero.world)
+        self.assertAlmostEqual(f_zero.pinch_index, f2.pinch_index, places=9)
+        with self.assertRaises(ValueError):
+            HandObservation(points=pts, world_points=[(0.0, 0.0, 0.0)] * 5)
+
 
 if __name__ == "__main__":
     unittest.main()

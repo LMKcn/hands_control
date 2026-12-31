@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 Point = Tuple[float, float]
+Point3 = Tuple[float, float, float]
 
 WRIST = 0
 THUMB_TIP = 4
@@ -52,10 +53,16 @@ class HandObservation:
     aspect: float = 1.0
     label: str = ""
     score: float = 1.0
+    # Optional metric 3D hand landmarks from MediaPipe (hand_world_landmarks,
+    # metres, origin at the hand's geometric centre). When present they make
+    # pinch/finger-extension ratios invariant to hand tilt and perspective.
+    world_points: Optional[List[Point3]] = None
 
     def __post_init__(self) -> None:
         if len(self.points) != 21:
             raise ValueError(f"expected 21 hand landmarks, got {len(self.points)}")
+        if self.world_points is not None and len(self.world_points) != 21:
+            raise ValueError(f"expected 21 world landmarks, got {len(self.world_points)}")
         if self.aspect <= 0:
             self.aspect = 1.0
 
@@ -70,6 +77,7 @@ class HandFeatures:
     pinch_ring: float = 1.0     # thumb tip <-> ring tip distance / palm size
     pinch_pinky: float = 1.0    # thumb tip <-> pinky tip distance / palm size
     extended: Dict[str, bool] = field(default_factory=dict)
+    world: bool = False         # True when ratios/extensions came from 3D world landmarks
 
     @property
     def is_fist(self) -> bool:
@@ -87,6 +95,10 @@ def _scaled(points: Sequence[Point], aspect: float) -> List[Point]:
 
 def distance(a: Point, b: Point) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def distance3(a: Point3, b: Point3) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
 
 def palm_size(points: Sequence[Point], aspect: float) -> float:
@@ -112,21 +124,36 @@ def palm_center(points: Sequence[Point]) -> Point:
     return (sum(xs) / len(xs), sum(ys) / len(ys))
 
 
-def extract_features(points: Sequence[Point], aspect: float) -> HandFeatures:
+def extract_features(points: Sequence[Point], aspect: float, world_points: Optional[Sequence[Point3]] = None) -> HandFeatures:
     if len(points) != 21:
         raise ValueError(f"expected 21 hand landmarks, got {len(points)}")
     px, py = palm_center(points)
-    size = palm_size(points, aspect)
-    ext = {name: finger_extended(points, aspect, name) for name in FINGER_JOINTS}
+    use_world = world_points is not None and len(world_points) == 21
+    if use_world:
+        wp = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in world_points]
+        size3 = distance3(wp[WRIST], wp[MIDDLE_MCP])
+        if not math.isfinite(size3) or size3 < 1e-6:
+            use_world = False
+    if use_world:
+        size = size3
+        pinch = {tip: distance3(wp[THUMB_TIP], wp[tip]) / size for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
+        ext = {}
+        for name, (_, pip, tip) in FINGER_JOINTS.items():
+            ext[name] = distance3(wp[WRIST], wp[tip]) > distance3(wp[WRIST], wp[pip]) * FINGER_EXTENDED_RATIO
+    else:
+        size = palm_size(points, aspect)
+        pinch = {tip: pinch_ratio(points, aspect, tip) for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
+        ext = {name: finger_extended(points, aspect, name) for name in FINGER_JOINTS}
     return HandFeatures(
         palm_x=px,
         palm_y=py,
         palm_size=size,
-        pinch_index=pinch_ratio(points, aspect, INDEX_TIP),
-        pinch_middle=pinch_ratio(points, aspect, MIDDLE_TIP),
-        pinch_ring=pinch_ratio(points, aspect, RING_TIP),
-        pinch_pinky=pinch_ratio(points, aspect, PINKY_TIP),
+        pinch_index=pinch[INDEX_TIP],
+        pinch_middle=pinch[MIDDLE_TIP],
+        pinch_ring=pinch[RING_TIP],
+        pinch_pinky=pinch[PINKY_TIP],
         extended=ext,
+        world=use_world,
     )
 
 

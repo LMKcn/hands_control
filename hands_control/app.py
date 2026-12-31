@@ -384,11 +384,11 @@ def run_image(cfg: Settings, image_path: str) -> Dict[str, object]:
         if obs is None:
             print(f"[image] {image_path}: no hand detected ({ms:.1f} ms)")
             return {"hand": False, "ms": ms}
-        f = extract_features(obs.points, obs.aspect)
+        f = extract_features(obs.points, obs.aspect, obs.world_points)
         print(
             f"[image] {image_path}: hand detected label={obs.label}({obs.score:.2f}) palm=({f.palm_x:.3f},{f.palm_y:.3f}) "
             f"size={f.palm_size:.3f} pinch_index={f.pinch_index:.2f} pinch_middle={f.pinch_middle:.2f} "
-            f"extended={f.extended} v_sign={f.is_v_sign} fist={f.is_fist} ({ms:.1f} ms)"
+            f"extended={f.extended} v_sign={f.is_v_sign} fist={f.is_fist} world={f.world} ({ms:.1f} ms)"
         )
         return {"hand": True, "ms": ms, "features": f.__dict__}
     finally:

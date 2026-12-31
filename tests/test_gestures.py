@@ -58,15 +58,36 @@ class GestureTests(unittest.TestCase):
             total += sum(a.dx for a in h.step(make_hand()) if a.kind == "move")
         self.assertLess(abs(total), 0.5)  # sub-pixel stillness
 
-    def test_left_pinch_is_click_and_drag(self):
+    def test_quick_pinch_is_click_on_release(self):
         h = EngineHarness()
         h.step(make_hand())
         acts1 = h.step(pinch_left())
         self.assertNotIn("left_down", kinds(acts1))
         acts2 = h.step(pinch_left())
-        self.assertEqual(kinds(acts2), ["left_down"])
+        self.assertEqual(acts2, [])  # pending: short pinch is not pressed yet
+        self.assertFalse(h.engine.left_down)
+        acts = h.step(make_hand())  # release quickly -> a click, not a drag
+        self.assertEqual(kinds(acts), ["left_down", "left_up"])
+        self.assertFalse(h.engine.left_down)
+
+    def test_single_frame_fast_pinch_still_clicks(self):
+        h = EngineHarness()
+        h.step(make_hand())
+        # 30 fps: a very quick pinch may only appear in a single frame. The
+        # strong-pinch fast path accepts it and commits the click on release.
+        self.assertEqual(h.step(pinch_left()), [])
+        acts = h.step(make_hand())
+        self.assertEqual(kinds(acts), ["left_down", "left_up"])
+
+    def test_left_pinch_hold_starts_drag_and_move(self):
+        h = EngineHarness()
+        h.step(make_hand())
+        saw_down = False
+        for _ in range(9):
+            if "left_down" in kinds(h.step(pinch_left())):
+                saw_down = True
+        self.assertTrue(saw_down)
         self.assertTrue(h.engine.left_down)
-        # hold pinch and move: drag produces pointer moves, never a right click
         total_dx = 0.0
         for _ in range(4):
             acts = h.step(shift(pinch_left(), -0.02, 0.0))
@@ -80,12 +101,39 @@ class GestureTests(unittest.TestCase):
         self.assertIn("left_up", kinds(acts))
         self.assertFalse(h.engine.left_down)
 
+    def test_left_pinch_move_starts_drag_before_hold_time(self):
+        h = EngineHarness()
+        h.step(make_hand())
+        self.assertEqual(h.step(pinch_left()), [])
+        acts = h.step(shift(pinch_left(), -0.03, 0.0))  # moved ~92 px > 18 px
+        self.assertEqual(kinds(acts)[:2], ["left_down", "move"])
+        self.assertGreater(acts[1].dx, 0)
+        self.assertTrue(h.engine.left_down)
+        acts = h.step(shift(pinch_left(), -0.05, 0.0))
+        self.assertNotIn("left_up", kinds(acts))
+        self.assertIn("move", kinds(acts))
+        self.assertIn("left_up", kinds(h.step(shift(make_hand(), -0.05, 0.0))))
+
+    def test_weak_pinch_does_not_click(self):
+        cfg = Settings(screen_width=1920, screen_height=1080)
+        h = EngineHarness(cfg)
+        h.step(make_hand())
+        weak = make_hand(thumb_tip=(0.45, 0.4844))  # ratio ~0.28: enters pinch_on but > commit threshold
+        acts = []
+        for _ in range(4):
+            acts += h.step(weak)
+        self.assertNotIn("left_down", kinds(acts))
+        self.assertNotIn("left_up", kinds(acts))
+        acts = h.step(make_hand())
+        self.assertEqual(acts, [])  # grazing the entry threshold is not a click
+
     def test_left_pinch_hysteresis_keeps_drag(self):
         h = EngineHarness()
         h.step(make_hand())
-        h.step(pinch_left())
-        self.assertIn("left_down", kinds(h.step(pinch_left())))
-        hold = make_hand(thumb_tip=(0.45, 0.5235))  # ratio ~0.45: between on (0.35) and off (0.55)
+        for _ in range(9):
+            h.step(pinch_left())
+        self.assertTrue(h.engine.left_down)
+        hold = make_hand(thumb_tip=(0.45, 0.5235))  # ratio ~0.45: between on (0.30) and off (0.50)
         for _ in range(3):
             acts = h.step(hold)
             self.assertNotIn("left_up", kinds(acts))
@@ -104,14 +152,12 @@ class GestureTests(unittest.TestCase):
     def test_right_click_once_per_pinch(self):
         h = EngineHarness()
         h.step(make_hand())
-        self.assertEqual(h.step(pinch_right()), [])
-        acts = h.step(pinch_right())
-        self.assertEqual(kinds(acts), ["right_click"])
+        # strong right pinch is accepted in a single frame (fast tap)
+        self.assertEqual(kinds(h.step(pinch_right())), ["right_click"])
         for _ in range(5):
             self.assertEqual(h.step(pinch_right()), [])
         # open, then pinch again
         h.step(make_hand())
-        h.step(pinch_right())
         self.assertEqual(kinds(h.step(pinch_right())), ["right_click"])
         self.assertFalse(h.engine.left_down)
 
@@ -154,8 +200,8 @@ class GestureTests(unittest.TestCase):
     def test_scroll_enters_even_if_left_was_held(self):
         h = EngineHarness()
         h.step(make_hand())
-        h.step(pinch_left())
-        h.step(pinch_left())
+        for _ in range(9):
+            h.step(pinch_left())
         self.assertTrue(h.engine.left_down)
         acts_open = h.step(v_sign())  # index straightens -> pinch released
         self.assertIn("left_up", kinds(acts_open))
@@ -179,8 +225,8 @@ class GestureTests(unittest.TestCase):
     def test_lost_hand_releases_left_button(self):
         h = EngineHarness()
         h.step(make_hand())
-        h.step(pinch_left())
-        h.step(pinch_left())
+        for _ in range(9):
+            h.step(pinch_left())
         self.assertTrue(h.engine.left_down)
         self.assertEqual(kinds(h.step(None)), ["left_up"])
         self.assertFalse(h.engine.left_down)
@@ -189,8 +235,8 @@ class GestureTests(unittest.TestCase):
     def test_pause_releases_left_and_ignores_input(self):
         h = EngineHarness()
         h.step(make_hand())
-        h.step(pinch_left())
-        h.step(pinch_left())
+        for _ in range(9):
+            h.step(pinch_left())
         self.assertTrue(h.engine.left_down)
         self.assertEqual(kinds(h.engine.set_enabled(False)), ["left_up"])
         self.assertFalse(h.engine.enabled)

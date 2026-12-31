@@ -200,10 +200,11 @@ class CustomActionTests(unittest.TestCase):
 
     def test_custom_pose_triggers_left_button_with_debounce(self):
         h = Harness(self._cfg([Mapping("point", "left_button")]))
-        self.assertEqual(kinds(h.at(0.10, make_hand(extended=("index",)))), [])
-        self.assertEqual(kinds(h.at(0.13, make_hand(extended=("index",)))), ["left_down"])
-        self.assertEqual(h.at(0.16, make_hand(extended=("index",))), [])
-        self.assertEqual(kinds(h.at(0.20, make_hand())), ["left_up"])
+        pose = make_hand(extended=("index",))
+        self.assertEqual(kinds(h.at(0.10, pose)), [])
+        self.assertEqual(kinds(h.at(0.13, pose)), [])  # pending tap/drag
+        self.assertEqual(h.at(0.16, pose), [])
+        self.assertEqual(kinds(h.at(0.20, make_hand())), ["left_down", "left_up"])
 
     def test_custom_pose_triggers_right_click_once(self):
         h = Harness(self._cfg([Mapping("three_fingers", "right_button")]))
@@ -237,11 +238,17 @@ class CustomActionTests(unittest.TestCase):
     def test_fist_can_be_bound_to_left_button_drag(self):
         h = Harness(self._cfg([Mapping("fist", "left_button")], freeze_fist=True))
         self.assertEqual(h.at(0.10, fist()), [])
-        self.assertIn("left_down", kinds(h.at(0.13, fist())))
-        # while held, palm motion drags the pointer even though the hand is a fist
+        self.assertEqual(h.at(0.13, fist()), [])  # pending
+        # while held, palm motion starts a drag even though the hand is a fist
         acts = h.at(0.16, shift(fist(), -0.02, 0.0))
-        self.assertIn("move", kinds(acts))
-        self.assertIn("left_up", kinds(h.at(0.20, make_hand())))
+        self.assertEqual(kinds(acts)[:2], ["left_down", "move"])
+        self.assertIn("left_up", kinds(h.at(0.20, shift(make_hand(), -0.02, 0.0))))
+
+    def test_tap_drag_can_be_disabled_for_immediate_left_button(self):
+        h = Harness(self._cfg([Mapping("pinch_index", "left_button")], tap_drag=False))
+        h.at(0.10, make_hand())
+        self.assertEqual(kinds(h.at(0.13, pinch_left())), ["left_down"])
+        self.assertIn("left_up", kinds(h.at(0.16, make_hand())))
 
     def test_open_palm_can_be_remapped_away_from_move(self):
         h = Harness(self._cfg([Mapping("open_palm", "right_button")]))

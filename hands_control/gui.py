@@ -40,7 +40,7 @@ RUN_LOG = ROOT / "hands_control-run.log"
 
 FLOAT_FIELDS = {
     "sensitivity", "acceleration", "speed_ref", "min_cutoff", "beta", "d_cutoff",
-    "absolute_margin", "pinch_on", "pinch_off", "scroll_gain", "digital_speed",
+    "absolute_margin", "pinch_on", "pinch_off", "pinch_fast_on", "drag_move_px", "scroll_gain", "digital_speed",
     "wheel_repeat_s", "log_interval", "min_detection_confidence", "min_tracking_confidence",
 }
 
@@ -49,8 +49,8 @@ class HandsControlGUI:
     def __init__(self, root: tk.Tk, config_path: Optional[str] = None) -> None:
         self.root = root
         self.root.title(f"hands_control {__version__} — 隔空触控板控制台")
-        self.root.geometry("1080x820")
-        self.root.minsize(920, 680)
+        self.root.geometry("1240x840")
+        self.root.minsize(1040, 700)
         try:
             for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont"):
                 tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
@@ -118,7 +118,7 @@ class HandsControlGUI:
         var = tk.DoubleVar(value=float(getattr(self.settings, field)))
         self._vars[field] = var
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=5)
-        val_lbl = ttk.Label(parent, width=7, anchor="e")
+        val_lbl = ttk.Label(parent, width=6, anchor="e")
 
         def on_change(_value=None, var=var, lbl=val_lbl, fmt=fmt):
             try:
@@ -126,7 +126,7 @@ class HandsControlGUI:
             except Exception:
                 pass
 
-        scale = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal", length=230, command=on_change)
+        scale = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal", length=205, command=on_change)
         scale.grid(row=row, column=1, sticky="w", padx=4, pady=5)
         val_lbl.grid(row=row, column=2, sticky="w", padx=(2, 8), pady=5)
         self._display_updaters.append(on_change)
@@ -136,6 +136,8 @@ class HandsControlGUI:
     def _add_spin(self, parent, row: int, label: str, field: str, frm: float, to: float, inc: float = 1, width: int = 7, integer: bool = True, pady: int = 4) -> int:
         if field == "wheel_repeat_ms":
             initial = int(round(self.settings.wheel_repeat_s * 1000.0))
+        elif field == "drag_hold_ms":
+            initial = int(round(self.settings.drag_hold_s * 1000.0))
         else:
             initial = getattr(self.settings, field)
         var = tk.IntVar(value=int(initial)) if integer else tk.DoubleVar(value=float(initial))
@@ -196,6 +198,13 @@ class HandsControlGUI:
         r += 1
         r = self._add_scale(right, r, "捏合按下阈值（越小越不易误触）", "pinch_on", 0.15, 0.60)
         r = self._add_scale(right, r, "捏合松开阈值（滞回）", "pinch_off", 0.40, 0.90)
+        r = self._add_scale(right, r, "快速点击阈值（单帧强捏合）", "pinch_fast_on", 0.08, 0.40)
+        tap_drag_var = tk.BooleanVar(value=self.settings.tap_drag)
+        self._vars["tap_drag"] = tap_drag_var
+        ttk.Checkbutton(right, text="左键点击/拖拽分离（短捏释放=点击，按住或移动=拖拽）", variable=tap_drag_var).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        r += 1
+        r = self._add_spin(right, r, "拖拽启动按住时间（毫秒）", "drag_hold_ms", 40, 1000, 10, width=7)
+        r = self._add_scale(right, r, "拖拽启动位移（像素）", "drag_move_px", 4.0, 80.0, "{:.0f}")
         r = self._add_spin(right, r, "捏合确认帧数（防抖）", "press_frames", 1, 8)
         r = self._add_spin(right, r, "滚轮连续间隔（毫秒）", "wheel_repeat_ms", 40, 1000, 10, width=7)
 
@@ -423,6 +432,8 @@ class HandsControlGUI:
             try:
                 if field == "wheel_repeat_ms":
                     var.set(int(round(s.wheel_repeat_s * 1000)))
+                elif field == "drag_hold_ms":
+                    var.set(int(round(s.drag_hold_s * 1000)))
                 else:
                     var.set(getattr(s, field))
             except Exception:
@@ -438,6 +449,9 @@ class HandsControlGUI:
             value = var.get()
             if field == "wheel_repeat_ms":
                 data["wheel_repeat_s"] = round(float(value) / 1000.0, 3)
+                continue
+            if field == "drag_hold_ms":
+                data["drag_hold_s"] = round(float(value) / 1000.0, 3)
                 continue
             if field in FLOAT_FIELDS:
                 value = round(float(value), 4)
