@@ -102,16 +102,24 @@ class Settings:
     blink_both_action: str = "left_click"   # both eyes blink
     blink_left_action: str = "left_click"   # only the left eye closes (wink)
     blink_right_action: str = "right_click" # only the right eye closes (wink)
+    # recenter gesture: N consecutive both-eye blinks ignore head motion for lock_s seconds
+    head_recenter_enabled: bool = True
+    head_recenter_blinks: int = 3
+    head_recenter_window_s: float = 2.5
+    head_recenter_lock_s: float = 1.0
     # hand gesture pause: open palm -> fist pauses; fist -> open palm resumes
     head_hand_pause: bool = True
     head_hand_frames: int = 2          # stable frames required to accept open/fist pose
     head_hand_interval: int = 3        # run the hand model every N camera frames
     # shoulder reference + rotation-aware tracking
     pose_model_path: str = "models/pose_landmarker_lite.task"
-    head_use_shoulders: bool = True    # use Pose Landmarker shoulder centre as translation reference
+    head_use_shoulders: bool = True    # allow Pose Landmarker shoulders as fallback/ROI hint (or primary when torso disabled)
     head_pose_interval: int = 3        # run the pose model every N camera frames
     head_rotation_gain_x: float = 1.5  # extra gain for in-place turn (nose relative to shoulder/eyes)
     head_rotation_gain_y: float = 1.5  # extra gain for head tilt/up-down (nose relative to shoulder/eyes)
+    # dynamic torso reference: select collar/shoulder/shirt texture points during the first seconds
+    head_use_torso_ref: bool = True
+    head_ref_select_s: float = 2.0
     # personal eye open/closed model trained from user-labelled frames
     eye_model_enabled: bool = True
     eye_model_path: str = "eye_model.json"
@@ -201,6 +209,12 @@ class Settings:
         self.head_pose_interval = int(max(1, min(10, self.head_pose_interval)))
         self.head_rotation_gain_x = float(max(-8.0, min(8.0, self.head_rotation_gain_x)))
         self.head_rotation_gain_y = float(max(-8.0, min(8.0, self.head_rotation_gain_y)))
+        self.head_recenter_enabled = bool(self.head_recenter_enabled)
+        self.head_recenter_blinks = int(max(2, min(6, self.head_recenter_blinks)))
+        self.head_recenter_window_s = float(max(0.8, min(10.0, self.head_recenter_window_s)))
+        self.head_recenter_lock_s = float(max(0.2, min(10.0, self.head_recenter_lock_s)))
+        self.head_use_torso_ref = bool(self.head_use_torso_ref)
+        self.head_ref_select_s = float(max(0.5, min(10.0, self.head_ref_select_s)))
         self.eye_model_enabled = bool(self.eye_model_enabled)
         self.eye_model_path = str(self.eye_model_path or "eye_model.json")
         self.eye_model_threshold = float(max(0.1, min(0.9, self.eye_model_threshold)))

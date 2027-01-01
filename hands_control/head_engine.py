@@ -22,6 +22,7 @@ from .filters import OneEuroFilter
 from .gestures import Action
 from .landmarks import HandObservation, extract_features
 from .pose_tracker import PoseObservation
+from .torso_ref import TorsoRefObservation
 
 
 BLINK_ACTIONS: "OrderedDict[str, str]" = OrderedDict([
@@ -232,6 +233,14 @@ class HeadControlEngine:
         self.last_hand_transition: Optional[str] = None
         self.last_hand_pose: Optional[str] = None
         self.motion_source: str = "nose"
+        # recenter (triple both-eye blink): ignore head motion for lock_s seconds
+        self._both_blinks: List[float] = []
+        self._recenter_until = -1.0
+        self.last_recenter_event: Optional[float] = None
+        self.recenter_count = 0
+        # dynamic torso reference selection state
+        self._ref_selecting = False
+        self._ref_remaining = 0.0
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -248,6 +257,11 @@ class HeadControlEngine:
             return "no face"
         if self._occluded_now:
             return "eye occluded (hand)"
+        if self._t_now < self._recenter_until:
+            remain = max(0.0, self._recenter_until - self._t_now)
+            return f"recenter (head ignored {remain:.1f}s)"
+        if self._ref_selecting:
+            return f"selecting reference ({max(0.0, self._ref_remaining):.1f}s)"
         if self.cfg.blink_enabled and self.blink.any_closed:
             return "eyes closed (blink)"
         return "head tracking"
@@ -273,6 +287,11 @@ class HeadControlEngine:
         self.last_blink_event = None
         self.last_hand_transition = None
         self.last_hand_pose = None
+        self._both_blinks.clear()
+        self._recenter_until = -1.0
+        self.last_recenter_event = None
+        self._ref_selecting = False
+        self._ref_remaining = 0.0
 
     def set_enabled(self, enabled: bool) -> List[Action]:
         enabled = bool(enabled)
@@ -299,6 +318,7 @@ class HeadControlEngine:
         hand_pose: Optional[str],
         pose: Optional[PoseObservation] = None,
         eye_occluded: bool = False,
+        torso_ref: Optional[TorsoRefObservation] = None,
     ) -> List[Action]:
         actions: List[Action] = []
         cfg = self.cfg
@@ -306,6 +326,9 @@ class HeadControlEngine:
         self.last_hand_pose = hand_pose
         self.last_blink_event = None
         self.last_hand_transition = None
+        self.last_recenter_event = None
+        self._ref_selecting = False
+        self._ref_remaining = 0.0
         if not self.enabled:
             self._reset_transient()
             return actions
@@ -320,6 +343,7 @@ class HeadControlEngine:
             self.last_hand_transition = transition
             self._reset_motion()
             self.blink.reset()
+            self._both_blinks.clear()
         paused = self.hand.paused
 
         if face is None:
@@ -329,11 +353,19 @@ class HeadControlEngine:
             self._occluded_now = False
             self.last_blink_left = 0.0
             self.last_blink_right = 0.0
+            self._both_blinks.clear()
             return actions
 
         self._has_face = True
         self.last_blink_left = float(face.blink_left)
         self.last_blink_right = float(face.blink_right)
+
+        # Recenter lock: ignore head motion, hold the pointer, suppress blink
+        # actions while the user returns their head to a comfortable position.
+        if t < self._recenter_until:
+            self.blink.reset()
+            self._reset_motion()
+            return actions
 
         if paused or not cfg.blink_enabled or occluded:
             self.blink.reset()
@@ -345,6 +377,21 @@ class HeadControlEngine:
         if event is not None:
             self.last_blink_event = event
             self._reset_motion()
+            if event == "both" and cfg.head_recenter_enabled:
+                self._both_blinks.append(float(t))
+                cutoff = float(t) - cfg.head_recenter_window_s
+                self._both_blinks = [bt for bt in self._both_blinks if bt >= cutoff]
+                if len(self._both_blinks) >= int(cfg.head_recenter_blinks):
+                    self._both_blinks.clear()
+                    self._recenter_until = float(t) + cfg.head_recenter_lock_s
+                    self.last_recenter_event = float(cfg.head_recenter_lock_s)
+                    self.recenter_count += 1
+                    self.blink.reset()
+                    return actions
+                actions.extend(self._map_blink(event))
+                return actions
+            if event in ("left", "right"):
+                self._both_blinks.clear()
             actions.extend(self._map_blink(event))
             return actions
         if paused:
@@ -354,6 +401,7 @@ class HeadControlEngine:
             # Hand/fist covers an eye: blendshapes read the covered eye as
             # closed and the face landmarks may jump; hold still and never click.
             self._reset_motion()
+            self._both_blinks.clear()
             return actions
         if any_closed:
             # Freeze the pointer while an eye is closed so the click lands on
@@ -361,14 +409,32 @@ class HeadControlEngine:
             self._reset_motion()
             return actions
 
-        # Translation reference: shoulder centre when available (whole-body /
-        # head translation), otherwise the nose point itself.
-        # Rotation reference: nose relative to shoulders (or, without pose,
-        # nose relative to the eye midpoint from facial landmarks). Turning
-        # or tilting the head in place moves the rotation reference while the
-        # shoulders stay put; it is added with its own gain.
-        pose_ok = bool(pose is not None and cfg.head_use_shoulders)
-        if pose_ok:
+        # Dynamic torso reference: during the first seconds the tracker picks
+        # collar / shoulder / shirt texture points; until they are locked the
+        # pointer stays still so setup movement does not drag the cursor.
+        if cfg.head_use_torso_ref and torso_ref is not None:
+            if torso_ref.selecting and not torso_ref.active and not torso_ref.failed:
+                self._ref_selecting = True
+                self._ref_remaining = float(torso_ref.remaining)
+                self._reset_motion()
+                self.motion_source = "selecting"
+                return actions
+
+        # Translation reference priority: locked torso points (dynamic), then
+        # Pose shoulders (if enabled), then the nose point itself.
+        # Rotation reference: nose relative to the torso reference / shoulders
+        # (or, without them, nose relative to the eye midpoint). Turning or
+        # tilting the head in place moves the rotation reference while the
+        # body reference stays put; it is added with its own gain.
+        pose_ok = bool(pose is not None and cfg.head_use_shoulders and pose.shoulder_y <= 1.0)
+        torso_ok = bool(cfg.head_use_torso_ref and torso_ref is not None and torso_ref.active)
+        if torso_ok:
+            source = "torso"
+            trans_raw_x, trans_raw_y = float(torso_ref.x), float(torso_ref.y)  # type: ignore[union-attr]
+            rot_raw: Optional[Tuple[float, float]] = (
+                face.nose_x - float(torso_ref.x), face.nose_y - float(torso_ref.y),  # type: ignore[union-attr]
+            )
+        elif pose_ok:
             source = "shoulders"
             trans_raw_x, trans_raw_y = float(pose.shoulder_x), float(pose.shoulder_y)
             rot_raw: Optional[Tuple[float, float]] = (face.nose_x - float(pose.shoulder_x), face.nose_y - float(pose.shoulder_y))

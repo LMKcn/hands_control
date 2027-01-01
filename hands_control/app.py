@@ -10,13 +10,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import Settings
-from .eye_model import EyeBlinkModel, EyeSampleCollector, eye_features
+from .eye_model import EyeBlinkModel, EyeSampleCollector, eye_features, load_eye_model_or_reason
 from .face_tracker import FaceObservation, FaceTracker, FaceTrackerOptions
 from .gestures import Action, GestureEngine
 from .head_engine import BLINK_ACTIONS, HeadControlEngine, hand_occludes_eyes, pose_from_hand
 from .landmarks import HAND_CONNECTIONS, HandObservation, extract_features, palm_center  # extract_features used by run_image
 from .mouse import BaseMouse, make_mouse
 from .pose_tracker import PoseObservation, PoseTracker, PoseTrackerOptions
+from .torso_ref import TorsoRefObservation, TorsoReferenceTracker
 from .tracker import HandTracker, TrackerOptions
 
 def _resource_root() -> Path:
@@ -452,7 +453,7 @@ def run(cfg: Settings) -> Dict[str, object]:
     return summary
 
 
-def _draw_head_preview(frame, face: Optional[FaceObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = "", hand_obs: Optional[HandObservation] = None, engine: Optional[HeadControlEngine] = None, pose: Optional[PoseObservation] = None):
+def _draw_head_preview(frame, face: Optional[FaceObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = "", hand_obs: Optional[HandObservation] = None, engine: Optional[HeadControlEngine] = None, pose: Optional[PoseObservation] = None, torso_ref: Optional[TorsoRefObservation] = None):
     import cv2
 
     view = cv2.flip(frame, 1) if mirror else frame.copy()
@@ -475,6 +476,19 @@ def _draw_head_preview(frame, face: Optional[FaceObservation], state: str, fps: 
         cv2.line(view, (lx, ly), (rx, ry), (255, 180, 60), 2, cv2.LINE_AA)
         cv2.drawMarker(view, (sx, sy), (255, 180, 60), cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
         cv2.putText(view, "shoulders", (max(4, min(w - 90, lx)), min(h - 24, ly + 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 180, 60), 1, cv2.LINE_AA)
+    if torso_ref is not None and torso_ref.points:
+        active = bool(torso_ref.active)
+        pt_color = (80, 230, 120) if active else (0, 200, 255)
+        for pt in torso_ref.points:
+            p = to_px(pt)
+            cv2.circle(view, p, 4 if active else 3, pt_color, -1, cv2.LINE_AA)
+            cv2.circle(view, p, 6, (30, 30, 30), 1, cv2.LINE_AA)
+        if active:
+            ref = to_px((torso_ref.x, torso_ref.y))
+            cv2.drawMarker(view, ref, (80, 230, 120), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+            cv2.putText(view, "torso ref", (max(4, min(w - 90, ref[0] + 10)), max(90, ref[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (80, 230, 120), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(view, f"selecting torso ref {torso_ref.remaining:.1f}s", (8, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 200, 255), 1, cv2.LINE_AA)
     if face is not None:
         nose = to_px((face.nose_x, face.nose_y))
         cv2.drawMarker(view, nose, (0, 220, 255), cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
@@ -507,8 +521,9 @@ def run_head(cfg: Settings) -> Dict[str, object]:
     pose_path = _resolve_path(cfg.pose_model_path)
     eye_model_path = _resolve_user_path(cfg.eye_model_path)
     eye_model: Optional[EyeBlinkModel] = None
+    eye_model_reason = "disabled"
     if cfg.eye_model_enabled:
-        eye_model = EyeBlinkModel.load(eye_model_path)
+        eye_model, eye_model_reason = load_eye_model_or_reason(eye_model_path)
     face_tracker = FaceTracker(
         FaceTrackerOptions(
             model_path=str(face_path),
@@ -549,11 +564,15 @@ def run_head(cfg: Settings) -> Dict[str, object]:
     infer_times: List[float] = []
     hand_infer_times: List[float] = []
     pose_infer_times: List[float] = []
+    torso_infer_times: List[float] = []
     frames = 0
     face_frames = 0
     hand_check_frames = 0
     hand_present_frames = 0
     engine = HeadControlEngine(cfg, using_personal_model=eye_model is not None)
+    torso_tracker: Optional[TorsoReferenceTracker] = None
+    if cfg.head_use_torso_ref:
+        torso_tracker = TorsoReferenceTracker(select_s=cfg.head_ref_select_s)
     state = "PAUSED (F8)" if not engine.enabled else "starting"
     t_start = time.perf_counter()
     last_status = t_start
@@ -565,7 +584,9 @@ def run_head(cfg: Settings) -> Dict[str, object]:
     legend = (
         f"blink>={cfg.blink_min_ms}ms: both={short_action.get(cfg.blink_both_action, cfg.blink_both_action)} "
         f"left={short_action.get(cfg.blink_left_action, cfg.blink_left_action)} right={short_action.get(cfg.blink_right_action, cfg.blink_right_action)} | "
+        + (f"{cfg.head_recenter_blinks}xBoth=recenter {cfg.head_recenter_lock_s:.1f}s | " if cfg.head_recenter_enabled else "")
         + ("fist=pause open=resume | " if cfg.head_hand_pause else "") + "F8 pause"
+        + (" | R=reselect ref" if torso_tracker is not None else "")
     )
     hand_every = max(1, int(cfg.head_hand_interval))
     pose_every = max(1, int(cfg.head_pose_interval))
@@ -573,6 +594,7 @@ def run_head(cfg: Settings) -> Dict[str, object]:
     last_hand_pose: Optional[str] = None
     last_pose_obs: Optional[PoseObservation] = None
     pose_hits = 0
+    torso_prev_active = False
 
     try:
         t_open0 = time.perf_counter()
@@ -585,14 +607,28 @@ def run_head(cfg: Settings) -> Dict[str, object]:
         print(
             f"[hands_control] head control: camera {cfg.width_actual}x{cfg.height_actual} @ {cap.get(cv2.CAP_PROP_FPS):.1f} fps requested {cfg.capture_fps}, "
             f"backend={getattr(cap, 'backend_name', cfg.backend)}, face_model={face_path.name}, hand_pause={cfg.head_hand_pause}, "
-            f"shoulders={cfg.head_use_shoulders}, eye_model={'personal' if eye_model is not None else 'blendshape'}, dry_run={cfg.dry_run} (startup {startup_s:.1f}s)",
+            f"shoulders={cfg.head_use_shoulders}, torso_ref={cfg.head_use_torso_ref}({cfg.head_ref_select_s:.1f}s), "
+            f"recenter={cfg.head_recenter_enabled}({cfg.head_recenter_blinks} blinks, {cfg.head_recenter_lock_s:.1f}s), "
+            f"eye_model={'personal' if eye_model is not None else 'blendshape'}, dry_run={cfg.dry_run} (startup {startup_s:.1f}s)",
             flush=True,
         )
         if eye_model is not None:
-            print(f"[hands_control] personal eye model loaded: {eye_model_path} (left open/closed={eye_model.left.samples_open}/{eye_model.left.samples_closed}, right={eye_model.right.samples_open}/{eye_model.right.samples_closed})", flush=True)
+            sc = eye_model.state_counts
+            print(
+                f"[hands_control] personal eye model loaded: {eye_model_path} (v{eye_model.version} {40}x{20}; "
+                f"open/closed/winkL/winkR={sc.get('open', 0)}/{sc.get('closed', 0)}/{sc.get('wink_left', 0)}/{sc.get('wink_right', 0)}; "
+                f"left train open/closed={eye_model.left.samples_open}/{eye_model.left.samples_closed})",
+                flush=True,
+            )
+        elif cfg.eye_model_enabled and eye_model_reason not in ("missing", "disabled"):
+            print(
+                f"[hands_control] personal eye model at {eye_model_path} ignored ({eye_model_reason}); "
+                f"retrain with --calibrate-eyes (the v0.5.2 model is 40x20, v1 24x12 is no longer loaded)",
+                flush=True,
+            )
         print(
             f"[hands_control] head: screen={cfg.screen_width}x{cfg.screen_height}, gain=({cfg.head_gain_x},{cfg.head_gain_y}), "
-            f"blink>={cfg.blink_min_ms}ms thr={cfg.blink_threshold}, mirror={cfg.mirror}",
+            f"blink>={cfg.blink_min_ms}ms thr={eye_model.threshold if eye_model is not None else cfg.blink_threshold}, mirror={cfg.mirror}",
             flush=True,
         )
         if cfg.preview:
@@ -665,9 +701,30 @@ def run_head(cfg: Settings) -> Dict[str, object]:
                     face_for_engine = dataclasses.replace(face_obs, blink_left=pl, blink_right=pr)
 
             t_now = time.perf_counter() - t_start
+            torso_obs_this: Optional[TorsoRefObservation] = None
+            if torso_tracker is not None:
+                t_r0 = time.perf_counter()
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                torso_obs_this = torso_tracker.update(
+                    gray, t_now, face_obs, pose_obs_this,
+                    hand_points=last_hand_obs.points if last_hand_obs is not None else None,
+                )
+                torso_infer_times.append((time.perf_counter() - t_r0) * 1000.0)
+                if torso_obs_this.active and not torso_prev_active:
+                    print(
+                        f"[hands_control] torso reference locked: {len(torso_obs_this.points)} points around "
+                        f"({torso_obs_this.x:.3f},{torso_obs_this.y:.3f}) after selection",
+                        flush=True,
+                    )
+                elif torso_obs_this.selecting and torso_prev_active:
+                    print("[hands_control] torso reference lost; selecting new points", flush=True)
+                elif torso_obs_this.failed and torso_prev_active:
+                    print("[hands_control] torso reference selection failed; falling back to shoulders/eyes", flush=True)
+                torso_prev_active = bool(torso_obs_this.active)
             prev_hand_debug = engine.last_hand_pose
             actions: List[Action] = engine.update(
                 t_now, face_for_engine, hand_pose_this, pose=pose_obs_this, eye_occluded=eye_occluded,
+                torso_ref=torso_obs_this,
             )
             mouse.apply(actions)
             for a in actions:
@@ -680,6 +737,8 @@ def run_head(cfg: Settings) -> Dict[str, object]:
                     print(f"  [{t_now:8.3f}s] blink {engine.last_blink_event} (L={engine.last_blink_left:.2f} R={engine.last_blink_right:.2f})", flush=True)
                 if engine.last_hand_transition:
                     print(f"  [{t_now:8.3f}s] hand {engine.last_hand_transition} (paused={engine.hand_paused})", flush=True)
+                if engine.last_recenter_event:
+                    print(f"  [{t_now:8.3f}s] recenter triggered: ignoring head motion for {engine.last_recenter_event:.2f}s", flush=True)
                 if engine.last_hand_pose != prev_hand_debug:
                     print(f"  [{t_now:8.3f}s] hand pose={engine.last_hand_pose} src={engine.motion_source} occluded={engine._occluded_now}", flush=True)
 
@@ -694,7 +753,7 @@ def run_head(cfg: Settings) -> Dict[str, object]:
                 view = _draw_head_preview(
                     frame, face_obs, state,
                     1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0),
-                    infer_ms, cfg.mirror, legend, last_hand_obs, engine, pose_obs_this,
+                    infer_ms, cfg.mirror, legend, last_hand_obs, engine, pose_obs_this, torso_obs_this,
                 )
                 cv2.imshow(WINDOW_NAME, view)
                 if cfg.preview_always_on_top and not topmost_applied:
@@ -704,6 +763,10 @@ def run_head(cfg: Settings) -> Dict[str, object]:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):
                     break
+                if key in (ord("r"), ord("R")) and torso_tracker is not None:
+                    torso_tracker.begin_selection(time.perf_counter() - t_start)
+                    torso_prev_active = False
+                    print("[hands_control] torso reference selection restarted (R)", flush=True)
                 try:
                     if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                         break
@@ -717,10 +780,12 @@ def run_head(cfg: Settings) -> Dict[str, object]:
                 avg_inf = sum(infer_times[-30:]) / max(1, len(infer_times[-30:]))
                 h_avg = (sum(hand_infer_times[-20:]) / len(hand_infer_times[-20:])) if hand_infer_times else 0.0
                 p_avg = (sum(pose_infer_times[-20:]) / len(pose_infer_times[-20:])) if pose_infer_times else 0.0
+                r_avg = (sum(torso_infer_times[-20:]) / len(torso_infer_times[-20:])) if torso_infer_times else 0.0
                 print(
-                    f"[status] t={el:5.1f}s frames={frames} eff_fps={recent_fps:4.1f} face_infer={avg_inf:5.1f}ms hand_infer={h_avg:5.1f}ms pose_infer={p_avg:5.1f}ms "
+                    f"[status] t={el:5.1f}s frames={frames} eff_fps={recent_fps:4.1f} face_infer={avg_inf:5.1f}ms hand_infer={h_avg:5.1f}ms pose_infer={p_avg:5.1f}ms torso_ms={r_avg:4.1f} "
                     f"face={100.0 * face_frames / max(1, frames):3.0f}% hand={100.0 * hand_present_frames / max(1, hand_check_frames):3.0f}% "
-                    f"src={engine.motion_source} hand_pose={engine.last_hand_pose or 'none'} "
+                    f"src={engine.motion_source} ref_pts={torso_tracker.point_count if torso_tracker is not None else 0} "
+                    f"hand_pose={engine.last_hand_pose or 'none'} recenter={engine.recenter_count} "
                     f"state={state} blink=({engine.last_blink_left:.2f},{engine.last_blink_right:.2f}) actions={dict(actions_count)}",
                     flush=True,
                 )
@@ -762,6 +827,9 @@ def run_head(cfg: Settings) -> Dict[str, object]:
         "hand_infer_avg_ms": round(sum(hand_infer_times) / len(hand_infer_times), 2) if hand_infer_times else 0.0,
         "pose_hits": pose_hits,
         "pose_infer_avg_ms": round(sum(pose_infer_times) / len(pose_infer_times), 2) if pose_infer_times else 0.0,
+        "torso_ref_points": torso_tracker.point_count if torso_tracker is not None else 0,
+        "torso_infer_avg_ms": round(sum(torso_infer_times) / len(torso_infer_times), 2) if torso_infer_times else 0.0,
+        "recenter_count": engine.recenter_count,
         "eye_model": "personal" if eye_model is not None else "blendshape",
         "frame_ms_avg": round(1000.0 * sum(frame_times) / len(frame_times), 2) if frame_times else 0.0,
         "actions": dict(actions_count),
@@ -775,11 +843,17 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
     """Interactive personal blink model calibration.
 
     Keys in the calibration window:
-      O / 1 : capture current frame as OPEN eyes sample
-      C / 0 : capture current frame as CLOSED eyes sample
+      O / 1 : capture current frame as BOTH EYES OPEN sample
+      C / 0 : capture current frame as BOTH EYES CLOSED sample
+      L / 2 : capture current frame as LEFT EYE ONLY closed (right eye open)
+      R / 3 : capture current frame as RIGHT EYE ONLY closed (left eye open)
       T / S : train and save personal eye model
-      R     : clear samples
+      X     : clear samples (Backspace also clears)
       Q/Esc : quit
+
+    The model is version 2: 40x20 CLAHE grayscale patches + eyeBlink /
+    eyeSquint / eyeWide per eye; both-closed and single-eye-closed samples are
+    reused for both eye classifiers.
     """
     cfg = cfg.validate()
     face_path = _resolve_path(cfg.face_model_path)
@@ -794,7 +868,7 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
         )
     )
     collector = EyeSampleCollector()
-    window_name = "eye calibration - O=open  C=closed  T=train+save  Q=quit"
+    window_name = "eye calibration - O=open C=closed L=winkL R=winkR T=train X=clear Q=quit"
     import cv2
 
     cap = None
@@ -807,8 +881,9 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
     try:
         cap, _first = _open_camera(cfg)
         print(
-            f"[calibration] personal eye model -> {model_path}; keys: O=open, C=closed, T/S=train+save, R=clear, Q/Esc=quit. "
-            f"Collect at least 3 open and 3 closed samples per eye (8+ recommended), with small variations of distance/angle.",
+            f"[calibration] personal eye model v2 (40x20 + eyeBlink/eyeSquint/eyeWide) -> {model_path}; "
+            f"keys: O=both open, C=both closed, L=only-left-closed, R=only-right-closed, T/S=train+save, X=clear, Q/Esc=quit. "
+            f"Collect at least 3 both-open and 3 both-closed samples (8+ recommended), plus optional 4-8 left-wink and 4-8 right-wink samples.",
             flush=True,
         )
         while True:
@@ -839,16 +914,17 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
                         cv2.rectangle(view, (min(p1[0], p2[0]), min(p1[1], p2[1])), (max(p1[0], p2[0]), max(p1[1], p2[1])), color, 1, cv2.LINE_AA)
                 nx, ny = to_px(face_obs.nose_x, face_obs.nose_y)
                 cv2.drawMarker(view, (nx, ny), (0, 220, 255), cv2.MARKER_CROSS, 12, 2, cv2.LINE_AA)
-            counts = collector.counts()["left"]
-            cv2.rectangle(view, (0, 0), (w, 28), (0, 0, 0), -1)
-            cv2.putText(view, f"eye calibration | OPEN={counts[0]} CLOSED={counts[1]} | O=open C=closed T=train/save Q=quit", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (255, 255, 255), 1, cv2.LINE_AA)
+            counts = collector.counts()
+            cv2.rectangle(view, (0, 0), (w, 52), (0, 0, 0), -1)
+            cv2.putText(view, "eye cal v2 40x20 | O=open C=closed L=wink-left R=wink-right | T=train X=clear Q=quit", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(view, f"samples: OPEN={counts['open']}  CLOSED={counts['closed']}  WINK-L={counts['wink_left']}  WINK-R={counts['wink_right']}", (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 255, 160), 1, cv2.LINE_AA)
             if face_obs is None:
                 msg = "no face detected"
             else:
-                msg = f"eyeBlink L={face_obs.blink_left:.2f} R={face_obs.blink_right:.2f} | boxes={'ok' if feats is not None else 'missing'} | per eye: open={counts[0]} closed={counts[1]}"
-            cv2.putText(view, msg, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 220, 255), 1, cv2.LINE_AA)
+                msg = f"blink L={face_obs.blink_left:.2f} R={face_obs.blink_right:.2f} | squint L={face_obs.squint_left:.2f} R={face_obs.squint_right:.2f} | wide L={face_obs.wide_left:.2f} R={face_obs.wide_right:.2f} | boxes={'ok' if feats is not None else 'missing'}"
+            cv2.putText(view, msg, (8, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (120, 220, 255), 1, cv2.LINE_AA)
             if flash and time.perf_counter() < flash_until:
-                cv2.putText(view, flash[:110], (8, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 255, 160), 1, cv2.LINE_AA)
+                cv2.putText(view, flash[:120], (8, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 255, 160), 1, cv2.LINE_AA)
             cv2.imshow(window_name, view)
             if cfg.preview_always_on_top and not topmost_applied:
                 topmost_applied = _set_preview_topmost(cv2, window_name)
@@ -860,45 +936,67 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
                 if feats is None:
                     flash, flash_until = "no face/eye boxes - sample NOT captured", now + 2.0
                 else:
-                    collector.add(feats, False)
-                    c = collector.counts()["left"]
-                    flash, flash_until = f"captured OPEN sample (#{c[0]})", now + 1.5
-                    print(f"[calibration] OPEN sample #{c[0]} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
+                    collector.add(feats, "open")
+                    c = collector.counts()
+                    flash, flash_until = f"captured BOTH-OPEN sample (#{c['open']})", now + 1.5
+                    print(f"[calibration] OPEN sample #{c['open']} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
             elif key in (ord("c"), ord("C"), ord("0")):
                 if feats is None:
                     flash, flash_until = "no face/eye boxes - sample NOT captured", now + 2.0
                 else:
-                    collector.add(feats, True)
-                    c = collector.counts()["left"]
-                    flash, flash_until = f"captured CLOSED sample (#{c[1]})", now + 1.5
-                    print(f"[calibration] CLOSED sample #{c[1]} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
-            elif key in (ord("r"), ord("R")):
+                    collector.add(feats, "closed")
+                    c = collector.counts()
+                    flash, flash_until = f"captured BOTH-CLOSED sample (#{c['closed']})", now + 1.5
+                    print(f"[calibration] CLOSED sample #{c['closed']} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
+            elif key in (ord("l"), ord("L"), ord("2")):
+                if feats is None:
+                    flash, flash_until = "no face/eye boxes - sample NOT captured", now + 2.0
+                else:
+                    collector.add(feats, "wink_left")
+                    c = collector.counts()
+                    flash, flash_until = f"captured LEFT-EYE-CLOSED (right eye open) sample (#{c['wink_left']})", now + 1.5
+                    print(f"[calibration] WINK-LEFT sample #{c['wink_left']} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
+            elif key in (ord("r"), ord("R"), ord("3")):
+                if feats is None:
+                    flash, flash_until = "no face/eye boxes - sample NOT captured", now + 2.0
+                else:
+                    collector.add(feats, "wink_right")
+                    c = collector.counts()
+                    flash, flash_until = f"captured RIGHT-EYE-CLOSED (left eye open) sample (#{c['wink_right']})", now + 1.5
+                    print(f"[calibration] WINK-RIGHT sample #{c['wink_right']} blendshape=({face_obs.blink_left:.2f},{face_obs.blink_right:.2f})", flush=True)
+            elif key in (ord("x"), ord("X"), 8):
                 collector = EyeSampleCollector()
                 flash, flash_until = "samples cleared", now + 1.5
                 print("[calibration] samples cleared", flush=True)
             elif key in (ord("t"), ord("T"), ord("s"), ord("S")):
                 if not collector.can_train():
-                    c = collector.counts()["left"]
-                    flash, flash_until = f"need >=3 OPEN and >=3 CLOSED samples (have open={c[0]}, closed={c[1]})", now + 3.0
-                    print(f"[calibration] train skipped: open={c[0]} closed={c[1]} (need >=3 each)", flush=True)
+                    c = collector.counts()
+                    flash, flash_until = f"need >=3 both-open and >=3 both-closed samples (have open={c['open']}, closed={c['closed']}; L/R winks optional)", now + 3.0
+                    print(f"[calibration] train skipped: open={c['open']} closed={c['closed']} (need >=3 each)", flush=True)
                 else:
                     try:
                         model = collector.train(threshold=cfg.eye_model_threshold)
                         model.trained_at = time.strftime("%Y-%m-%d %H:%M:%S")
                         saved = model.save(model_path)
 
-                        def _acc(samples, clf):
-                            if not samples:
+                        def _acc(side: str, clf):
+                            xs, ys = collector.eye_labeled(side)
+                            if not xs:
                                 return 0.0
-                            ok_n = sum(1 for f, lab in samples if (clf.predict_proba(f) >= clf.threshold) == bool(lab))
-                            return ok_n / len(samples)
+                            ok_n = sum(
+                                1 for f, lab in zip(xs, ys)
+                                if (clf.predict_proba(f) >= clf.threshold) == bool(lab)
+                            )
+                            return ok_n / len(xs)
 
-                        la = _acc(collector.left, model.left)
-                        ra = _acc(collector.right, model.right)
+                        la = _acc("left", model.left)
+                        ra = _acc("right", model.right)
                         saved_model = True
-                        flash, flash_until = f"model saved: {saved.name} train_acc L={la:.0%} R={ra:.0%}", now + 3.0
+                        flash, flash_until = f"model v2 saved: {saved.name} (40x20) train_acc L={la:.0%} R={ra:.0%}", now + 3.0
                         print(
-                            f"[calibration] model saved: {saved}; open={model.left.samples_open} closed={model.left.samples_closed}; "
+                            f"[calibration] model v2 (40x20) saved: {saved}; states={model.state_counts}; "
+                            f"left train open/closed={model.left.samples_open}/{model.left.samples_closed}; "
+                            f"right={model.right.samples_open}/{model.right.samples_closed}; "
                             f"train_accuracy left={la:.3f} right={ra:.3f}; threshold={model.threshold}",
                             flush=True,
                         )
@@ -920,10 +1018,12 @@ def run_eye_calibration(cfg: Settings) -> Dict[str, object]:
             cv2.destroyAllWindows()
         except Exception:
             pass
-    counts = collector.counts()["left"]
+    counts = collector.counts()
     summary: Dict[str, object] = {
-        "samples_open": counts[0],
-        "samples_closed": counts[1],
+        "samples_open": counts["open"],
+        "samples_closed": counts["closed"],
+        "samples_wink_left": counts["wink_left"],
+        "samples_wink_right": counts["wink_right"],
         "model_saved": saved_model,
         "model_path": str(model_path),
         "exit_code": exit_code,

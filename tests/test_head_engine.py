@@ -5,6 +5,7 @@ from hands_control.face_tracker import FaceObservation
 from hands_control.head_engine import BlinkDetector, HandPauseController, HeadControlEngine, hand_occludes_eyes, pose_from_hand
 from hands_control.landmarks import HandObservation
 from hands_control.pose_tracker import PoseObservation
+from hands_control.torso_ref import TorsoRefObservation
 from tests.synth import ASPECT, fist, make_hand, pinch_left, shift, v_sign
 
 
@@ -149,9 +150,9 @@ class HeadEngineTests(unittest.TestCase):
         eng = HeadControlEngine(cfg)
         return cfg, eng, {"t": 0.0}
 
-    def step(self, eng, st, face_obs=None, hand_pose=None, dt=1.0 / 30.0, pose=None, eye_occluded=False):
+    def step(self, eng, st, face_obs=None, hand_pose=None, dt=1.0 / 30.0, pose=None, eye_occluded=False, torso_ref=None):
         st["t"] += dt
-        return eng.update(st["t"], face_obs, hand_pose, pose=pose, eye_occluded=eye_occluded)
+        return eng.update(st["t"], face_obs, hand_pose, pose=pose, eye_occluded=eye_occluded, torso_ref=torso_ref)
 
     def test_head_movement_maps_to_relative_pointer_motion(self):
         cfg, eng, st = self.make()
@@ -443,6 +444,179 @@ class HeadEngineTests(unittest.TestCase):
         self.assertEqual(HeadControlEngine(cfg, using_personal_model=True).blink.threshold, 0.50)
         self.assertEqual(HeadControlEngine(cfg, using_personal_model=False).blink.threshold, 0.60)
 
+    # ------------------------------------------------------------------ recenter (triple both-eye blink)
+    def _both_blink_at(self, eng, st, nx=0.5, ny=0.5):
+        acts = []
+        for _ in range(7):
+            acts += self.step(eng, st, face(nx, ny, 0.9, 0.9))
+        acts += self.step(eng, st, face(nx, ny, 0.05, 0.05))
+        return acts
+
+    def test_three_both_blinks_trigger_recenter_lock(self):
+        cfg, eng, st = self.make(head_recenter_enabled=True, head_recenter_blinks=3, head_recenter_lock_s=1.0)
+        self.step(eng, st, face())
+        # first two both-eye blinks perform the configured both action (left click)
+        self.assertEqual(kinds(self._both_blink_at(eng, st)), ["left_down", "left_up"])
+        self.assertEqual(kinds(self._both_blink_at(eng, st)), ["left_down", "left_up"])
+        # third blink triggers recenter instead of clicking
+        self.assertEqual(self._both_blink_at(eng, st), [])
+        self.assertEqual(eng.recenter_count, 1)
+        self.assertAlmostEqual(eng.last_recenter_event, 1.0)
+        # during the lock: head motion ignored, pointer held, blinks suppressed
+        acts = []
+        for _ in range(5):
+            acts += self.step(eng, st, face(0.45, 0.5, 0.05, 0.05))
+        # a complete blink inside the lock (7 closed + 1 open frames) does not click
+        lock_acts = []
+        for _ in range(7):
+            lock_acts += self.step(eng, st, face(0.45, 0.5, 0.9, 0.9))
+        lock_acts += self.step(eng, st, face(0.45, 0.5, 0.05, 0.05))
+        self.assertEqual(lock_acts, [])
+        # 16 more frames = 29 frames after trigger, still locked (t < 1.0 s)
+        for _ in range(16):
+            acts += self.step(eng, st, face(0.45, 0.5, 0.05, 0.05))
+        self.assertEqual([a for a in acts if a.kind == "move"], [])
+        self.assertIn("recenter", eng.state)
+        # 30th frame (t == until): lock expires and the head at its recentered
+        # position becomes the new baseline without emitting a jump
+        self.assertEqual([a for a in self.step(eng, st, face(0.45, 0.5, 0.05, 0.05)) if a.kind == "move"], [])
+        self.assertNotIn("recenter", eng.state)
+        self.assertEqual(eng.motion_source, "nose")
+        # motion resumes relative to the new head position without a jump
+        moved = [a for a in self.step(eng, st, face(0.44, 0.5, 0.05, 0.05)) if a.kind == "move"]
+        self.assertEqual(len(moved), 1)
+        self.assertGreater(moved[0].dx, 0)
+
+    def test_recenter_lock_duration_is_configurable(self):
+        cfg, eng, st = self.make(head_recenter_enabled=True, head_recenter_lock_s=0.5)
+        self.step(eng, st, face())
+        for _ in range(3):
+            self._both_blink_at(eng, st)
+        self.assertEqual(eng.recenter_count, 1)
+        # 14 frames (~0.467 s) still locked, 15th frame (~0.5 s) expires
+        for _ in range(14):
+            self.step(eng, st, face(0.5, 0.5))
+        self.assertIn("recenter", eng.state)
+        self.step(eng, st, face(0.5, 0.5))
+        self.assertNotIn("recenter", eng.state)
+
+    def test_recenter_can_be_disabled(self):
+        cfg, eng, st = self.make(head_recenter_enabled=False)
+        self.step(eng, st, face())
+        for i in range(3):
+            self.assertEqual(kinds(self._both_blink_at(eng, st)), ["left_down", "left_up"])
+        self.assertEqual(eng.recenter_count, 0)
+        self.assertNotIn("recenter", eng.state)
+
+    def test_recenter_requires_blinks_within_window(self):
+        cfg, eng, st = self.make(head_recenter_window_s=1.0)
+        self.step(eng, st, face())
+        self._both_blink_at(eng, st)
+        for _ in range(35):  # ~1.17 s gap > window
+            self.step(eng, st, face())
+        self._both_blink_at(eng, st)
+        self._both_blink_at(eng, st)
+        self.assertEqual(eng.recenter_count, 0)
+        self.assertNotIn("recenter", eng.state)
+
+    def test_single_wink_or_hand_pause_breaks_recenter_sequence(self):
+        cfg, eng, st = self.make()
+        self.step(eng, st, face())
+        self._both_blink_at(eng, st)          # 1 both
+        self._blink(eng, st, 0.9, 0.05, 7)    # left wink interrupts
+        self.step(eng, st, face(0.5, 0.5, 0.05, 0.05))
+        self._both_blink_at(eng, st)          # 1 both
+        self._both_blink_at(eng, st)          # 2 both
+        self.assertEqual(eng.recenter_count, 0)
+        # hand pause also clears a partial sequence
+        for _ in range(3):
+            self.step(eng, st, face(), hand_pose="fist")
+        self.assertTrue(eng.hand_paused)
+        for _ in range(3):
+            self.step(eng, st, face(), hand_pose="open")
+        self.assertFalse(eng.hand_paused)
+        self.assertEqual(eng._both_blinks, [])
+        self._both_blink_at(eng, st)
+        self.assertEqual(eng.recenter_count, 0)
+
+    # ------------------------------------------------------------------ dynamic torso reference
+    def test_torso_reference_translation_and_rotation_decomposition(self):
+        cfg, eng, st = self.make(
+            head_rotation_gain_x=1.5, head_rotation_gain_y=1.5,
+            head_use_torso_ref=True, head_use_shoulders=True,
+        )
+        pose = PoseObservation(shoulder_x=0.5, shoulder_y=0.95, shoulder_width=0.4)
+        ref0 = TorsoRefObservation(x=0.5, y=0.9, active=True, points=((0.5, 0.9),))
+        self.step(eng, st, face(0.5, 0.5), pose=pose, torso_ref=ref0)
+        self.assertEqual(eng.motion_source, "torso")  # torso reference takes priority over Pose shoulders
+        # torso and nose move together -> translation only (rotation residual unchanged)
+        ref1 = TorsoRefObservation(x=0.48, y=0.9, active=True, points=((0.48, 0.9),))
+        trans_total = 0.0
+        dy_total = 0.0
+        for _ in range(20):  # let the 1-Euro filter settle; accumulated motion equals displacement
+            for a in self.step(eng, st, face(0.48, 0.5), pose=pose, torso_ref=ref1):
+                if a.kind == "move":
+                    trans_total += a.dx
+                    dy_total += a.dy
+        self.assertAlmostEqual(trans_total, 0.02 * 1920 * 2.0, delta=0.5)  # +dx when mirrored, raw left
+        self.assertAlmostEqual(dy_total, 0.0, places=6)
+        # torso fixed, nose turns -> rotation component with gain 1.5
+        rot_total = 0.0
+        for _ in range(20):
+            for a in self.step(eng, st, face(0.46, 0.5), pose=pose, torso_ref=ref1):
+                if a.kind == "move":
+                    rot_total += a.dx
+        self.assertAlmostEqual(rot_total, 0.02 * 1.5 * 1920 * 2.0, delta=0.5)
+        self.assertAlmostEqual(rot_total / trans_total, 1.5, delta=0.02)
+
+    def test_torso_selecting_holds_pointer_then_seeds_without_jump(self):
+        cfg, eng, st = self.make(head_use_torso_ref=True)
+        selecting = TorsoRefObservation(selecting=True, remaining=1.2, points=((0.5, 0.9),))
+        moves = [a for a in self.step(eng, st, face(0.5, 0.5), torso_ref=selecting) if a.kind == "move"]
+        self.assertEqual(moves, [])
+        self.assertIn("selecting reference", eng.state)
+        self.assertIn("1.2s", eng.state)
+        self.assertEqual(eng.motion_source, "selecting")
+        # selection finishes: first active frame seeds the baseline (no jump), then tracks
+        active = TorsoRefObservation(x=0.5, y=0.9, active=True, points=((0.5, 0.9),))
+        self.assertEqual([a for a in self.step(eng, st, face(0.6, 0.5), torso_ref=active) if a.kind == "move"], [])
+        self.assertEqual(eng.motion_source, "torso")
+        self.assertNotIn("selecting", eng.state)
+        active2 = TorsoRefObservation(x=0.48, y=0.9, active=True, points=((0.48, 0.9),))
+        moves = [a for a in self.step(eng, st, face(0.58, 0.5), torso_ref=active2) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
+        # R re-selection: selecting again freezes, then resumes from a new baseline
+        self.assertEqual(self.step(eng, st, face(0.58, 0.5), torso_ref=selecting), [])
+        self.assertIn("selecting reference", eng.state)
+        active3 = TorsoRefObservation(x=0.40, y=0.85, active=True, points=((0.40, 0.85),))
+        self.assertEqual([a for a in self.step(eng, st, face(0.52, 0.45), torso_ref=active3) if a.kind == "move"], [])
+        self.assertEqual(eng.motion_source, "torso")
+
+    def test_torso_failed_falls_back_to_shoulders_and_eye_midpoint(self):
+        cfg, eng, st = self.make(head_use_torso_ref=True, head_use_shoulders=True)
+        pose = PoseObservation(shoulder_x=0.5, shoulder_y=0.95, shoulder_width=0.4)
+        failed = TorsoRefObservation(failed=True)
+        self.step(eng, st, face(0.5, 0.5), pose=pose, torso_ref=failed)
+        self.assertEqual(eng.motion_source, "shoulders")
+        moves = [a for a in self.step(eng, st, face(0.48, 0.5), pose=pose, torso_ref=failed) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
+        # without pose shoulders it falls back to the face eye-midpoint proxy
+        f = face(0.48, 0.5)
+        f.eye_mid_x, f.eye_mid_y, f.eye_dist = 0.5, 0.45, 0.08
+        self.step(eng, st, f, pose=None, torso_ref=failed)
+        self.assertEqual(eng.motion_source, "face")
+        # Pose shoulders estimated below the frame are not used as a fallback reference
+        off = PoseObservation(shoulder_x=0.5, shoulder_y=1.12, shoulder_width=0.7)
+        self.step(eng, st, f, pose=off, torso_ref=failed)
+        self.assertEqual(eng.motion_source, "face")
+
+    def test_torso_reference_can_be_disabled(self):
+        cfg, eng, st = self.make(head_use_torso_ref=False, head_use_shoulders=True)
+        pose = PoseObservation(shoulder_x=0.5, shoulder_y=0.95, shoulder_width=0.4)
+        active = TorsoRefObservation(x=0.5, y=0.9, active=True, points=((0.5, 0.9),))
+        self.step(eng, st, face(0.5, 0.5), pose=pose, torso_ref=active)
+        self.assertEqual(eng.motion_source, "shoulders")
+
 
 class HeadConfigTests(unittest.TestCase):
     def test_defaults_and_clamps(self):
@@ -466,6 +640,21 @@ class HeadConfigTests(unittest.TestCase):
         self.assertEqual(s.head_rotation_gain_y, -8.0)
         self.assertEqual(s.head_pose_interval, 1)
         self.assertEqual(s.eye_model_threshold, 0.9)
+        self.assertTrue(s.head_recenter_enabled and s.head_use_torso_ref)
+        self.assertEqual(s.head_recenter_blinks, 3)
+        self.assertEqual(s.head_recenter_lock_s, 1.0)
+        self.assertEqual(s.head_recenter_window_s, 2.5)
+        self.assertEqual(s.head_ref_select_s, 2.0)
+        s2 = Settings(head_recenter_blinks=1, head_recenter_lock_s=99, head_recenter_window_s=99, head_ref_select_s=0.01).validate()
+        self.assertEqual(s2.head_recenter_blinks, 2)
+        self.assertEqual(s2.head_recenter_lock_s, 10.0)
+        self.assertEqual(s2.head_recenter_window_s, 10.0)
+        self.assertEqual(s2.head_ref_select_s, 0.5)
+        s3 = Settings(head_recenter_blinks=99, head_recenter_lock_s=0.01, head_recenter_window_s=0.01, head_ref_select_s=99).validate()
+        self.assertEqual(s3.head_recenter_blinks, 6)
+        self.assertEqual(s3.head_recenter_lock_s, 0.2)
+        self.assertEqual(s3.head_recenter_window_s, 0.8)
+        self.assertEqual(s3.head_ref_select_s, 10.0)
         with self.assertRaises(ValueError):
             Settings(blink_left_action="explode").validate()
 

@@ -34,6 +34,11 @@ class FaceObservation:
     nose_y: float
     blink_left: float = 0.0
     blink_right: float = 0.0
+    # extra per-eye blendshape helpers (used by the personal eye model)
+    squint_left: float = 0.0
+    squint_right: float = 0.0
+    wide_left: float = 0.0
+    wide_right: float = 0.0
     # facial geometry for rotation-proxy head control and personal eye models
     eye_mid_x: Optional[float] = None
     eye_mid_y: Optional[float] = None
@@ -115,13 +120,21 @@ class FaceTracker:
         if face_blends and face_blends[0]:
             for cat in face_blends[0]:
                 name = str(getattr(cat, "category_name", "") or "")
-                if name in ("eyeBlinkLeft", "eyeBlinkRight"):
+                if name in (
+                    "eyeBlinkLeft", "eyeBlinkRight",
+                    "eyeSquintLeft", "eyeSquintRight",
+                    "eyeWideLeft", "eyeWideRight",
+                ):
                     blends[name] = float(getattr(cat, "score", 0.0) or 0.0)
         return FaceObservation(
             nose_x=float(nose.x),
             nose_y=float(nose.y),
             blink_left=blends.get("eyeBlinkLeft", 0.0),
             blink_right=blends.get("eyeBlinkRight", 0.0),
+            squint_left=blends.get("eyeSquintLeft", 0.0),
+            squint_right=blends.get("eyeSquintRight", 0.0),
+            wide_left=blends.get("eyeWideLeft", 0.0),
+            wide_right=blends.get("eyeWideRight", 0.0),
             eye_mid_x=eye_mid_x,
             eye_mid_y=eye_mid_y,
             eye_dist=float(eye_dist),
