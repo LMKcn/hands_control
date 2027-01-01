@@ -263,7 +263,7 @@ class HeadControlEngine:
         if self._ref_selecting:
             return f"selecting reference ({max(0.0, self._ref_remaining):.1f}s)"
         if self.cfg.blink_enabled and self.blink.any_closed:
-            return "eyes closed (blink)"
+            return "eyes closed"
         return "head tracking"
 
     def _reset_motion(self) -> None:
@@ -303,6 +303,10 @@ class HeadControlEngine:
 
     def _map_blink(self, event: str) -> List[Action]:
         cfg = self.cfg
+        if not cfg.blink_right_click_enabled:
+            # Right click is optional: with it disabled every eye closure
+            # (both eyes, left eye or right eye) acts as a left click.
+            return _blink_action("left_click")
         kind = {
             "both": cfg.blink_both_action,
             "left": cfg.blink_left_action,
@@ -426,7 +430,7 @@ class HeadControlEngine:
         # (or, without them, nose relative to the eye midpoint). Turning or
         # tilting the head in place moves the rotation reference while the
         # body reference stays put; it is added with its own gain.
-        pose_ok = bool(pose is not None and cfg.head_use_shoulders and pose.shoulder_y <= 1.0)
+        pose_ok = bool(pose is not None and cfg.head_use_shoulders)
         torso_ok = bool(cfg.head_use_torso_ref and torso_ref is not None and torso_ref.active)
         if torso_ok:
             source = "torso"

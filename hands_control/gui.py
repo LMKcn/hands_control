@@ -97,6 +97,7 @@ class HandsControlGUI:
 
         self._vars: Dict[str, Any] = {}
         self._blink_vars: Dict[str, tk.StringVar] = {}
+        self._blink_combos: List[ttk.Combobox] = []
         self._display_updaters: List[Any] = []
         self._scale_meta: Dict[str, tuple] = {}
         self._scale_widgets: Dict[str, tuple] = {}
@@ -128,6 +129,7 @@ class HandsControlGUI:
         self._build_notebook()
         self._restore_ui_from_settings()
         self._refresh_eye_model_status()
+        self._update_blink_combo_state()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         msg = f"就绪。配置文件：{self.config_path}"
         if self.load_warning:
@@ -413,17 +415,28 @@ class HandsControlGUI:
 
     # ================================================================== HEAD (eVIacam)
     def _make_blink_combo(self, parent, row: int, label: str, field: str) -> int:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=4)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=2)
         var = tk.StringVar(value=self._blink_id_to_label.get(getattr(self.settings, field), "无动作"))
         self._blink_vars[field] = var
-        ttk.Combobox(parent, textvariable=var, state="readonly", values=list(BLINK_ACTIONS.values()), width=18).grid(row=row, column=1, sticky="w", padx=4, pady=4)
+        combo = ttk.Combobox(parent, textvariable=var, state="readonly", values=list(BLINK_ACTIONS.values()), width=18)
+        combo.grid(row=row, column=1, sticky="w", padx=4, pady=2)
+        self._blink_combos.append(combo)
         return row + 1
+
+    def _update_blink_combo_state(self) -> None:
+        var = self._vars.get("blink_right_click_enabled")
+        enabled = bool(var.get()) if var is not None else False
+        for combo in self._blink_combos:
+            try:
+                combo.configure(state="readonly" if enabled else "disabled")
+            except Exception:
+                pass
 
     def _build_head_tab(self) -> None:
         tab = self.tab_head
         ttk.Label(
             tab,
-            text="eVIacam 增强头部控制：前几秒自动从肩/衣领/衣服纹理选参考点并跟踪，区分平移与转头/抬头；眨眼点击；握拳暂停；连续 3 次双眼眨回中。",
+            text="eVIacam 增强头部控制：前几秒自动从肩/衣领/衣服纹理选参考点并跟踪，区分平移与转头/抬头；闭眼点击；握拳暂停；连续 3 次双眼闭合回中。",
             style="Hint.TLabel", wraplength=1180, justify="left",
         ).pack(fill="x", pady=(0, 4))
         # Reserve the bottom action/status row first so it is never pushed out
@@ -448,7 +461,7 @@ class HandsControlGUI:
         r = 0
         r = self._add_check(motion, r, "动态躯干参考点：前几秒自动从衣领/肩/衣服纹理选点并跟踪", "head_use_torso_ref", col=0, span=3, pady=2)
         r = self._add_scale(motion, r, "参考点选择时长（秒）", "head_ref_select_s", 0.5, 8.0, "{:.1f}", 0.5, pady=4)
-        r = self._add_check(motion, r, "Pose 肩线作后备（动态参考不可用/关闭时）", "head_use_shoulders", col=0, span=3, pady=2)
+        r = self._add_check(motion, r, "Pose 肩线作后备（动态参考不可用/被拒绝/关闭时）", "head_use_shoulders", col=0, span=3, pady=2)
         r = self._add_scale(motion, r, "水平灵敏度（屏宽/画面宽）", "head_gain_x", 0.5, 8.0, "{:.2f}", 0.05, pady=4)
         r = self._add_scale(motion, r, "垂直灵敏度（屏高/画面高）", "head_gain_y", 0.5, 8.0, "{:.2f}", 0.05, pady=4)
         r = self._add_scale(motion, r, "加速度（快移额外增益）", "head_acceleration", 0.0, 2.0, "{:.2f}", 0.01, pady=4)
@@ -465,44 +478,50 @@ class HandsControlGUI:
         r += 1
         ttk.Label(
             motion,
-            text="参考点与鼻尖一起动=整体平移；参考点不动、鼻尖相对偏移=转头/抬头（按附加增益）。不可用时回退 Pose 肩线或眼中点；预览窗按 R 重选。",
+            text="参考点按刚体运动（平移+旋转，角速度/半径统一）；离群点剔除，运动离散则放弃并回退仅用肩线。与鼻尖同动=平移，鼻尖相对偏移=转头/抬头；R 重选。",
             style="Hint.TLabel", wraplength=540, justify="left",
         ).grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(3, 1))
 
-        recenter = ttk.LabelFrame(mid, text="回中（连续双眼眨眼后把头回正）", padding=4)
+        recenter = ttk.LabelFrame(mid, text="回中（连续双眼闭合后把头回正）", padding=4)
         recenter.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=2)
         rr = 0
-        rr = self._add_check(recenter, rr, "启用回中：连续 3 次双眼眨眼 → 暂时忽略头部动作", "head_recenter_enabled", col=0, span=3, pady=2)
+        rr = self._add_check(recenter, rr, "启用回中：连续 3 次双眼闭合 → 暂时忽略头部动作", "head_recenter_enabled", col=0, span=3, pady=2)
         rr = self._add_scale(recenter, rr, "回中时忽略头部时长（秒）", "head_recenter_lock_s", 0.3, 5.0, "{:.1f}", 0.1, pady=4)
-        rr = self._add_spin(recenter, rr, "触发回中的连续双眼眨眼次数", "head_recenter_blinks", 2, 6, 1, width=5, pady=4)
+        rr = self._add_spin(recenter, rr, "触发回中的连续双眼闭合次数", "head_recenter_blinks", 2, 6, 1, width=5, pady=4)
         ttk.Label(
             recenter,
-            text="回中期间忽略头部、冻结指针、不触发点击；结束后以回正头位重新设基线。触发那次的双眼动作不执行；不想前两次点击可把「双眼同时闭合」设为无动作。",
+            text="回中期间忽略头部、冻结指针、不点击；结束后按回正头位重设基线。触发那次不点击，前两次仍按映射（未启用右键时均为左键单击）。",
             style="Hint.TLabel", wraplength=540, justify="left",
         ).grid(row=rr, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 1))
 
         right = ttk.Frame(mid)
         right.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(6, 0), pady=2)
-        blink = ttk.LabelFrame(right, text="眨眼 / 左右单眼眨眼点击", padding=4)
+        blink = ttk.LabelFrame(right, text="闭眼点击 / 左右单眼闭合", padding=4)
         blink.pack(fill="x", pady=(0, 6))
         rb = 0
-        rb = self._add_check(blink, rb, "启用眨眼点击（双眼 / 左眼 / 右眼分别映射）", "blink_enabled", col=0, span=3, pady=2)
+        blink_var = self._bool_var("blink_enabled")
+        ttk.Checkbutton(blink, text="启用闭眼点击", variable=blink_var).grid(row=rb, column=0, columnspan=1, sticky="w", padx=(6, 2), pady=2)
+        right_click_var = self._bool_var("blink_right_click_enabled")
+        right_click_var.trace_add("write", lambda *_: self._update_blink_combo_state())
+        ttk.Checkbutton(blink, text="启用右键功能（不选则所有闭眼只触发左键）", variable=right_click_var).grid(row=rb, column=1, columnspan=2, sticky="w", padx=(2, 6), pady=2)
+        rb += 1
         rb = self._add_spin(blink, rb, "最短闭合时长（毫秒，默认 200）", "blink_min_ms", 30, 2000, 10, width=7, pady=4)
         rb = self._add_spin(blink, rb, "最长闭合时长（毫秒，0=不限）", "blink_max_ms", 0, 5000, 50, width=7, pady=4)
-        rb = self._add_scale(blink, rb, "眨眼闭合阈值（eyeBlink 分数）", "blink_threshold", 0.30, 0.95, "{:.2f}", 0.01, pady=4)
+        rb = self._add_scale(blink, rb, "闭眼判定阈值（eyeBlink 分数）", "blink_threshold", 0.30, 0.95, "{:.2f}", 0.01, pady=4)
         rb = self._make_blink_combo(blink, rb, "双眼同时闭合 →", "blink_both_action")
-        rb = self._make_blink_combo(blink, rb, "仅左眼闭合（左眨）→", "blink_left_action")
-        rb = self._make_blink_combo(blink, rb, "仅右眼闭合（右眨）→", "blink_right_action")
-        rb = self._add_check(blink, rb, "小眼睛适配：优先使用个人眨眼模型（eye_model.json 存在时）", "eye_model_enabled", col=0, span=3, pady=2)
+        rb = self._make_blink_combo(blink, rb, "仅左眼闭合（右眼睁）→", "blink_left_action")
+        rb = self._make_blink_combo(blink, rb, "仅右眼闭合（左眼睁）→", "blink_right_action")
+        rb = self._add_check(blink, rb, "小眼睛适配：优先使用个人闭眼模型（eye_model.json 存在时）", "eye_model_enabled", col=0, span=3, pady=2)
         rb = self._add_scale(blink, rb, "个人模型闭眼概率阈值", "eye_model_threshold", 0.20, 0.80, "{:.2f}", 0.01, pady=4)
         calib_row = ttk.Frame(blink)
         calib_row.grid(row=rb, column=0, columnspan=3, sticky="w", padx=6, pady=(2, 0))
-        ttk.Button(calib_row, text="采集/训练个人眨眼模型…", command=self._launch_eye_calibration).pack(side="left")
-        ttk.Label(calib_row, textvariable=self.eye_model_label_var, style="Hint.TLabel", wraplength=360, justify="left").pack(side="left", padx=(8, 0))
+        ttk.Button(calib_row, text="采集/训练个人闭眼模型…", command=self._launch_eye_calibration).pack(side="left")
+        ttk.Button(calib_row, text="打开模型所在文件夹…", command=self._open_eye_model_folder).pack(side="left", padx=(6, 0))
+        ttk.Label(calib_row, textvariable=self.eye_model_label_var, style="Hint.TLabel", wraplength=245, justify="left").pack(side="left", padx=(6, 0))
         rb += 1
         ttk.Label(
             blink,
-            text="闭合=闭眼分数≥阈值 持续到睁开；闭眼冻结指针，手遮眼自动抑制。个人模型 v2：40×20+CLAHE+3 项特征（eyeBlink/eyeSquint/eyeWide）。校准窗按键：O 双眼睁、C 双眼闭（各 8+ 次），L 只闭左眼、R 只闭右眼（各 4–8 次，用于单眼眨专项训练），T 训练并保存，X 清空，Q 退出。",
+            text="一次闭合=闭眼分数≥阈值并持续到重新睁开（闭眼时冻结指针、手遮眼自动抑制）。未勾选「启用右键功能」时，无论左眼、右眼还是双眼闭合都只触发左键单击，三个动作下拉暂不生效；勾选后才按以下映射执行。个人模型 v2：40×20+CLAHE；校准窗按键 O 双眼睁、C 双眼闭（各 8+ 次）、L 只闭左眼、R 只闭右眼（各 4–8 次）、T 训练保存、X 清空、Q 退出。",
             style="Hint.TLabel", wraplength=560, justify="left",
         ).grid(row=rb, column=0, columnspan=3, sticky="w", padx=8, pady=(3, 1))
 
@@ -571,7 +590,7 @@ class HandsControlGUI:
         r = self._add_spin(preview, r, "逻辑屏高（0=自动取主屏）", "screen_height", 0, 10000, 100, width=8)
         verbose_var = tk.BooleanVar(value=self.settings.verbose)
         self._vars["verbose"] = verbose_var
-        ttk.Checkbutton(preview, text="在日志里记录每个动作与眨眼/握拳事件（verbose）", variable=verbose_var).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=3)
+        ttk.Checkbutton(preview, text="在日志里记录每个动作与闭眼/握拳事件（verbose）", variable=verbose_var).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=3)
         r += 1
         ttk.Label(preview, text="热键（全局，两种模式共用）：F8 暂停 / 恢复，F9 退出；预览窗内 Esc / Q 也可退出。", style="Hint.TLabel", wraplength=540, justify="left").grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 2))
 
@@ -627,7 +646,7 @@ class HandsControlGUI:
             sc = model.state_counts
             self.eye_model_label_var.set(
                 f"个人模型 v{model.version}：{p.name} 已训练（睁{sc.get('open', 0)} 闭{sc.get('closed', 0)} "
-                f"左眨{sc.get('wink_left', 0)} 右眨{sc.get('wink_right', 0)}，阈值 {model.threshold:.2f}）"
+                f"左闭{sc.get('wink_left', 0)} 右闭{sc.get('wink_right', 0)}，阈值 {model.threshold:.2f}）"
             )
         elif reason.startswith("legacy"):
             self.eye_model_label_var.set(
@@ -656,7 +675,7 @@ class HandsControlGUI:
 
     def _launch_eye_calibration(self) -> None:
         if self._calib_running():
-            messagebox.showinfo("正在校准", "眼睛校准窗口已在运行，请先完成或关闭它。")
+            messagebox.showinfo("正在校准", "闭眼模型校准窗口已在运行，请先完成或关闭它。")
             return
         if self._head_running():
             self._stop_head()
@@ -674,11 +693,25 @@ class HandsControlGUI:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
             self.calib_proc = subprocess.Popen(args, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=self._calib_log_file, stderr=subprocess.STDOUT, creationflags=flags, env=env)
         except Exception as e:
-            messagebox.showerror("启动校准失败", f"无法打开眼睛校准窗口：\n{e}")
+            messagebox.showerror("启动校准失败", f"无法打开闭眼模型校准窗口：\n{e}")
             return
-        self.status_var.set("眼睛校准窗口已打开：O=双眼睁开，C=双眼闭合（建议各 8+ 次），L=只闭左眼，R=只闭右眼（各 4–8 次），T=训练并保存，X=清空，Q/Esc=退出。")
-        self.head_status_var.set("眼睛校准进行中：O/C=双侧睁闭，L/R=单眼眨样本，T=训练保存，X=清空，Q=退出。")
+        self.status_var.set("闭眼模型校准窗口已打开：O=双眼睁开，C=双眼闭合（建议各 8+ 次），L=只闭左眼，R=只闭右眼（各 4–8 次），T=训练并保存，X=清空，Q/Esc=退出。")
+        self.head_status_var.set("闭眼模型校准进行中：O/C=双眼睁开/闭合，L/R=只闭左眼/只闭右眼，T=训练保存，X=清空，Q=退出。")
         self.root.after(500, self._poll_calib)
+
+    def _open_eye_model_folder(self) -> None:
+        p = self._eye_model_file()
+        folder = p.parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+            self.status_var.set(f"已打开模型所在文件夹：{folder}")
+            self.head_status_var.set(f"已打开模型所在文件夹：{folder}")
+        except Exception as e:
+            messagebox.showerror("打开失败", f"无法打开文件夹：\n{folder}\n{e}")
 
     def _poll_calib(self) -> None:
         p = self.calib_proc
@@ -704,11 +737,11 @@ class HandsControlGUI:
         except Exception:
             pass
         if rc == 0:
-            self.status_var.set(f"眼睛校准已结束。{self.eye_model_label_var.get()}")
-            self.head_status_var.set(f"眼睛校准已结束：{self.eye_model_label_var.get()}")
+            self.status_var.set(f"闭眼模型校准已结束。{self.eye_model_label_var.get()}")
+            self.head_status_var.set(f"闭眼模型校准已结束：{self.eye_model_label_var.get()}")
         else:
-            self.status_var.set(f"眼睛校准进程已结束（返回码 {rc}）：{detail or '详见 ' + CALIB_LOG.name}")
-            self.head_status_var.set(f"眼睛校准结束（返回码 {rc}）。")
+            self.status_var.set(f"闭眼模型校准进程已结束（返回码 {rc}）：{detail or '详见 ' + CALIB_LOG.name}")
+            self.head_status_var.set(f"闭眼模型校准结束（返回码 {rc}）。")
 
     # ------------------------------------------------------------------ mappings UI
     def _gesture_label(self, gid: str) -> str:
@@ -817,6 +850,7 @@ class HandsControlGUI:
                 pass
         for field, var in self._blink_vars.items():
             var.set(self._blink_id_to_label.get(getattr(s, field, "none"), "无动作"))
+        self._update_blink_combo_state()
         for upd in self._display_updaters:
             upd()
         self._refresh_tree()

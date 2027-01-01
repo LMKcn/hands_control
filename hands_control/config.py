@@ -102,6 +102,7 @@ class Settings:
     blink_both_action: str = "left_click"   # both eyes blink
     blink_left_action: str = "left_click"   # only the left eye closes (wink)
     blink_right_action: str = "right_click" # only the right eye closes (wink)
+    blink_right_click_enabled: bool = False  # False: every eye closure acts as a left click
     # recenter gesture: N consecutive both-eye blinks ignore head motion for lock_s seconds
     head_recenter_enabled: bool = True
     head_recenter_blinks: int = 3
@@ -195,6 +196,7 @@ class Settings:
             self.blink_max_ms = self.blink_min_ms
         self.blink_max_ms = min(10000, self.blink_max_ms)
         self.blink_threshold = float(max(0.2, min(0.98, self.blink_threshold)))
+        self.blink_right_click_enabled = bool(self.blink_right_click_enabled)
         allowed = ("none", "left_click", "right_click", "double_click")
         for field_name in ("blink_both_action", "blink_left_action", "blink_right_action"):
             val = str(getattr(self, field_name) or "none").lower()

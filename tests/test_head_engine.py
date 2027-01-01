@@ -143,6 +143,7 @@ class HeadEngineTests(unittest.TestCase):
             head_min_cutoff=10.0, head_beta=0.0,
             blink_enabled=True, blink_min_ms=200, blink_max_ms=1500, blink_threshold=0.6,
             blink_both_action="left_click", blink_left_action="left_click", blink_right_action="right_click",
+            blink_right_click_enabled=True,
             head_hand_pause=True, head_hand_frames=2,
         )
         base.update(kw)
@@ -233,6 +234,28 @@ class HeadEngineTests(unittest.TestCase):
         self.assertEqual(kinds(self._blink(eng, st, 0.05, 0.05, 1)), ["double_click"])
         self._blink(eng, st, 0.9, 0.05, 7)
         self.assertEqual(self._blink(eng, st, 0.05, 0.05, 1), [])
+
+    def test_right_click_disabled_makes_every_eye_closure_left_click(self):
+        cfg, eng, st = self.make(
+            blink_right_action="right_click", blink_both_action="double_click",
+            blink_left_action="right_click", blink_right_click_enabled=False,
+        )
+        self.step(eng, st, face())
+        # both eyes closed
+        self._blink(eng, st, 0.9, 0.9, 7)
+        self.assertEqual(kinds(self._blink(eng, st, 0.05, 0.05, 1)), ["left_down", "left_up"])
+        # only left eye closed
+        self._blink(eng, st, 0.9, 0.05, 7)
+        self.assertEqual(kinds(self._blink(eng, st, 0.05, 0.05, 1)), ["left_down", "left_up"])
+        # only right eye closed -> also left click (no right_click action anywhere)
+        self._blink(eng, st, 0.05, 0.9, 7)
+        self.assertEqual(kinds(self._blink(eng, st, 0.05, 0.05, 1)), ["left_down", "left_up"])
+        self.assertEqual(eng.last_blink_event, "right")
+        # enabling the option restores the configured mappings
+        cfg2, eng2, st2 = self.make(blink_right_click_enabled=True)
+        self.step(eng2, st2, face())
+        self._blink(eng2, st2, 0.05, 0.9, 7)
+        self.assertEqual(kinds(self._blink(eng2, st2, 0.05, 0.05, 1)), ["right_click"])
 
     def test_blink_threshold_and_duration_configurable_in_engine(self):
         cfg, eng, st = self.make(blink_threshold=0.85, blink_min_ms=500)
@@ -605,10 +628,13 @@ class HeadEngineTests(unittest.TestCase):
         f.eye_mid_x, f.eye_mid_y, f.eye_dist = 0.5, 0.45, 0.08
         self.step(eng, st, f, pose=None, torso_ref=failed)
         self.assertEqual(eng.motion_source, "face")
-        # Pose shoulders estimated below the frame are not used as a fallback reference
+        # If reference points are rejected, the fallback is the Pose shoulder line
+        # itself (even when the shoulders are estimated near/below the frame edge)
         off = PoseObservation(shoulder_x=0.5, shoulder_y=1.12, shoulder_width=0.7)
         self.step(eng, st, f, pose=off, torso_ref=failed)
-        self.assertEqual(eng.motion_source, "face")
+        self.assertEqual(eng.motion_source, "shoulders")
+        moves = [a for a in self.step(eng, st, face(0.5, 0.5), pose=off, torso_ref=failed) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
 
     def test_torso_reference_can_be_disabled(self):
         cfg, eng, st = self.make(head_use_torso_ref=False, head_use_shoulders=True)
@@ -626,6 +652,7 @@ class HeadConfigTests(unittest.TestCase):
         self.assertEqual(s.blink_threshold, 0.60)
         self.assertEqual((s.blink_both_action, s.blink_left_action, s.blink_right_action), ("left_click", "left_click", "right_click"))
         self.assertTrue(s.blink_enabled and s.head_hand_pause)
+        self.assertFalse(s.blink_right_click_enabled)
         self.assertFalse(s.preview_always_on_top)
         s = Settings(head_gain_x=99, head_gain_y=0.001, head_deadzone=9, blink_min_ms=1, blink_max_ms=10, blink_threshold=5, head_hand_frames=0, head_hand_interval=99, head_rotation_gain_x=99, head_rotation_gain_y=-99, head_pose_interval=0, eye_model_threshold=5).validate()
         self.assertEqual(s.head_gain_x, 20.0)

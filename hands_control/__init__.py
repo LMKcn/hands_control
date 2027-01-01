@@ -3,5 +3,5 @@
 All image processing happens on this machine. No frames or landmarks leave it.
 """
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 __all__ = ["__version__"]

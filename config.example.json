@@ -93,6 +93,7 @@
   "blink_both_action": "left_click",
   "blink_left_action": "left_click",
   "blink_right_action": "right_click",
+  "blink_right_click_enabled": false,
   "head_recenter_enabled": true,
   "head_recenter_blinks": 3,
   "head_recenter_window_s": 2.5,
