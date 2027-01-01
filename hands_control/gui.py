@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -71,6 +72,8 @@ class HandsControlGUI:
 
         self._vars: Dict[str, Any] = {}
         self._display_updaters: List[Any] = []
+        self._scale_meta: Dict[str, tuple] = {}
+        self._scale_widgets: Dict[str, tuple] = {}
         self.proc: Optional[subprocess.Popen] = None
         self._log_file = None
         self.status_var = tk.StringVar(value="")
@@ -114,21 +117,63 @@ class HandsControlGUI:
         ttk.Label(frm, textvariable=self.config_label_var, style="Hint.TLabel").pack(side="right", pady=(6, 0))
 
     # ------------------------------------------------------------------ widgets helpers
-    def _add_scale(self, parent, row: int, label: str, field: str, frm: float, to: float, fmt: str = "{:.2f}") -> int:
+    def _add_scale(self, parent, row: int, label: str, field: str, frm: float, to: float, fmt: str = "{:.2f}", step: float = 0.01) -> int:
         var = tk.DoubleVar(value=float(getattr(self.settings, field)))
         self._vars[field] = var
+        m = re.search(r"\.(\d+)f", fmt)
+        decimals = int(m.group(1)) if m else 2
+        self._scale_meta[field] = (float(frm), float(to), float(step), decimals)
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(8, 4), pady=5)
-        val_lbl = ttk.Label(parent, width=6, anchor="e")
 
-        def on_change(_value=None, var=var, lbl=val_lbl, fmt=fmt):
+        def normalize(value):
+            v = max(float(frm), min(float(to), float(value)))
+            return round(v, decimals)
+
+        def on_change(_value=None, var=var):
             try:
-                lbl.configure(text=fmt.format(float(var.get())))
+                v = float(var.get())
+                if v < frm - 1e-9 or v > to + 1e-9:
+                    var.set(normalize(v))
             except Exception:
                 pass
 
-        scale = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal", length=205, command=on_change)
+        def adjust(delta):
+            try:
+                cur = float(var.get())
+            except Exception:
+                cur = float(getattr(self.settings, field))
+            var.set(normalize(cur + delta))
+            on_change()
+            return "break"
+
+        def commit(_event=None):
+            try:
+                v = normalize(float(var.get()))
+            except Exception:
+                v = normalize(float(getattr(self.settings, field)))
+            var.set(v)
+            on_change()
+            return None
+
+        scale = ttk.Scale(parent, from_=frm, to=to, variable=var, orient="horizontal", length=185, command=on_change, takefocus=True)
         scale.grid(row=row, column=1, sticky="w", padx=4, pady=5)
-        val_lbl.grid(row=row, column=2, sticky="w", padx=(2, 8), pady=5)
+        # Numeric fine-tuning next to the slider: editable Spinbox + arrow keys
+        # on the focused slider (Up/Right = +step, Down/Left = -step; Shift = 5 steps).
+        spin = ttk.Spinbox(parent, from_=frm, to=to, increment=step, textvariable=var, width=8)
+        spin.grid(row=row, column=2, sticky="w", padx=(2, 8), pady=5)
+        spin.bind("<FocusOut>", commit)
+        spin.bind("<Return>", commit)
+        scale.bind("<Up>", lambda _e, s=step: adjust(s))
+        scale.bind("<Right>", lambda _e, s=step: adjust(s))
+        scale.bind("<Down>", lambda _e, s=step: adjust(-s))
+        scale.bind("<Left>", lambda _e, s=step: adjust(-s))
+        scale.bind("<Shift-Up>", lambda _e, s=step: adjust(s * 5))
+        scale.bind("<Shift-Right>", lambda _e, s=step: adjust(s * 5))
+        scale.bind("<Shift-Down>", lambda _e, s=step: adjust(-s * 5))
+        scale.bind("<Shift-Left>", lambda _e, s=step: adjust(-s * 5))
+        scale.bind("<ButtonPress-1>", lambda _e, w=scale: w.focus_set())
+        scale.bind("<ButtonRelease-1>", commit)
+        self._scale_widgets[field] = (scale, spin)
         self._display_updaters.append(on_change)
         on_change()
         return row + 1
@@ -182,29 +227,29 @@ class HandsControlGUI:
         ttk.Radiobutton(mode_frame, text="相对（触控板式）", variable=mode_var, value="relative").pack(side="left")
         ttk.Radiobutton(mode_frame, text="绝对（指向屏幕位置）", variable=mode_var, value="absolute").pack(side="left", padx=(10, 0))
         r += 1
-        r = self._add_scale(left, r, "灵敏度（指针速度）", "sensitivity", 0.2, 5.0)
-        r = self._add_scale(left, r, "加速度（快移额外增益）", "acceleration", 0.0, 2.0)
-        r = self._add_scale(left, r, "静止平滑（越小越稳）", "min_cutoff", 0.2, 5.0)
-        r = self._add_scale(left, r, "快速跟手（越大延迟越小）", "beta", 0.0, 3.0)
-        r = self._add_scale(left, r, "四向移动速度（px/s 基准）", "digital_speed", 40, 1500, "{:.0f}")
+        r = self._add_scale(left, r, "灵敏度（指针速度）", "sensitivity", 0.2, 5.0, "{:.2f}", 0.05)
+        r = self._add_scale(left, r, "加速度（快移额外增益）", "acceleration", 0.0, 2.0, "{:.2f}", 0.01)
+        r = self._add_scale(left, r, "静止平滑（越小越稳）", "min_cutoff", 0.2, 5.0, "{:.2f}", 0.02)
+        r = self._add_scale(left, r, "快速跟手（越大延迟越小）", "beta", 0.0, 3.0, "{:.2f}", 0.02)
+        r = self._add_scale(left, r, "四向移动速度（px/s 基准）", "digital_speed", 40, 1500, "{:.0f}", 10)
 
         right = ttk.LabelFrame(tab, text="滚轮与点击", padding=6)
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
         r = 0
-        r = self._add_scale(right, r, "滚轮速度（格/屏高）", "scroll_gain", 1.0, 40.0, "{:.1f}")
+        r = self._add_scale(right, r, "滚轮速度（格/屏高）", "scroll_gain", 1.0, 40.0, "{:.1f}", 0.5)
         scroll_nat = tk.BooleanVar(value=self.settings.scroll_natural)
         self._vars["scroll_natural"] = scroll_nat
         ttk.Checkbutton(right, text="滚轮自然方向（手向下 → 页面向上滚）", variable=scroll_nat).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=4)
         r += 1
-        r = self._add_scale(right, r, "捏合按下阈值（越小越不易误触）", "pinch_on", 0.15, 0.60)
-        r = self._add_scale(right, r, "捏合松开阈值（滞回）", "pinch_off", 0.40, 0.90)
-        r = self._add_scale(right, r, "快速点击阈值（单帧强捏合）", "pinch_fast_on", 0.08, 0.40)
+        r = self._add_scale(right, r, "捏合按下阈值（越小越不易误触）", "pinch_on", 0.15, 0.60, "{:.2f}", 0.01)
+        r = self._add_scale(right, r, "捏合松开阈值（滞回）", "pinch_off", 0.40, 0.90, "{:.2f}", 0.01)
+        r = self._add_scale(right, r, "快速点击阈值（单帧强捏合）", "pinch_fast_on", 0.08, 0.40, "{:.2f}", 0.01)
         tap_drag_var = tk.BooleanVar(value=self.settings.tap_drag)
         self._vars["tap_drag"] = tap_drag_var
         ttk.Checkbutton(right, text="左键点击/拖拽分离（短捏释放=点击，按住或移动=拖拽）", variable=tap_drag_var).grid(row=r, column=0, columnspan=3, sticky="w", padx=6, pady=2)
         r += 1
         r = self._add_spin(right, r, "拖拽启动按住时间（毫秒）", "drag_hold_ms", 40, 1000, 10, width=7)
-        r = self._add_scale(right, r, "拖拽启动位移（像素）", "drag_move_px", 4.0, 80.0, "{:.0f}")
+        r = self._add_scale(right, r, "拖拽启动位移（像素）", "drag_move_px", 4.0, 80.0, "{:.0f}", 1)
         r = self._add_spin(right, r, "捏合确认帧数（防抖）", "press_frames", 1, 8)
         r = self._add_spin(right, r, "滚轮连续间隔（毫秒）", "wheel_repeat_ms", 40, 1000, 10, width=7)
 
@@ -216,7 +261,7 @@ class HandsControlGUI:
         row = self._add_check(opts, row, "启动后立即启用控制（不勾选 = 先暂停，按 F8 开始）", "start_enabled", col=0, span=2)
         ttk.Checkbutton(opts, text="显示实时预览窗（骨架+状态）", variable=self._bool_var("preview")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
         ttk.Checkbutton(opts, text="仅试运行（不控制真实鼠标）", variable=self._bool_var("dry_run")).grid(row=row, column=1, sticky="w", padx=6, pady=4)
-        ttk.Label(tab, text="提示：全局热键 F8 暂停/恢复，F9 退出；预览窗内 Esc/Q 也可退出。所有参数改动需点“保存配置”或启动时自动保存。", style="Hint.TLabel", wraplength=980).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(tab, text="调参提示：点击滑块后可用方向键微调（↑/→ 增加，↓/← 减少；按住 Shift 步长 ×5），右侧数字框可直接输入数值或点上下箭头；回车/移出焦点生效。全局热键 F8 暂停/恢复，F9 退出；预览窗内 Esc/Q 也可退出。所有参数改动需点“保存配置”或启动时自动保存。", style="Hint.TLabel", wraplength=1120, justify="left").grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _bool_var(self, field: str) -> tk.BooleanVar:
         var = tk.BooleanVar(value=bool(getattr(self.settings, field)))
@@ -301,15 +346,15 @@ class HandsControlGUI:
         ttk.Entry(model, textvariable=model_var, width=34).grid(row=r, column=1, sticky="w", padx=4, pady=4)
         ttk.Button(model, text="浏览…", command=self._browse_model).grid(row=r, column=2, padx=(2, 8), pady=4)
         r += 1
-        r = self._add_scale(model, r, "手部检测置信度", "min_detection_confidence", 0.05, 0.95)
-        r = self._add_scale(model, r, "手部跟踪置信度", "min_tracking_confidence", 0.05, 0.95)
+        r = self._add_scale(model, r, "手部检测置信度", "min_detection_confidence", 0.05, 0.95, "{:.2f}", 0.01)
+        r = self._add_scale(model, r, "手部跟踪置信度", "min_tracking_confidence", 0.05, 0.95, "{:.2f}", 0.01)
 
         adv = ttk.LabelFrame(tab, text="高级参数", padding=6)
         adv.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
         r = 0
-        r = self._add_scale(adv, r, "绝对模式边缘留空", "absolute_margin", 0.0, 0.45)
+        r = self._add_scale(adv, r, "绝对模式边缘留空", "absolute_margin", 0.0, 0.45, "{:.2f}", 0.01)
         r = self._add_spin(adv, r, "V 字进入滚轮确认帧数", "scroll_frames", 1, 10)
-        r = self._add_scale(adv, r, "状态日志刷新间隔（秒，0=安静）", "log_interval", 0.0, 10.0, "{:.1f}")
+        r = self._add_scale(adv, r, "状态日志刷新间隔（秒，0=安静）", "log_interval", 0.0, 10.0, "{:.1f}", 0.5)
         r = self._add_spin(adv, r, "逻辑屏宽（0=自动取主屏）", "screen_width", 0, 10000, 100, width=8)
         r = self._add_spin(adv, r, "逻辑屏高（0=自动取主屏）", "screen_height", 0, 10000, 100, width=8)
         verbose_var = tk.BooleanVar(value=self.settings.verbose)
@@ -457,6 +502,9 @@ class HandsControlGUI:
                 value = round(float(value), 4)
             elif field in ("camera_index", "capture_width", "capture_height", "capture_fps", "press_frames", "scroll_frames", "screen_width", "screen_height"):
                 value = int(value)
+            if field in self._scale_meta:
+                frm, to, _step, decimals = self._scale_meta[field]
+                value = round(max(frm, min(to, float(value))), decimals)
             data[field] = value
         # GUI exposes one pinch pair; keep the legacy middle-finger fields in sync.
         data["right_pinch_on"] = data.get("pinch_on", self.settings.pinch_on)
