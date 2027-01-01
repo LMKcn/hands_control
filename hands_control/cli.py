@@ -17,6 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="version", version=f"hands_control {__version__}")
     p.add_argument("--gui", action="store_true", help="open the settings / launcher GUI (Tkinter)")
+    p.add_argument("--head", action="store_true", help="run enhanced head control (Face Landmarker: head move, blink/wink clicks, fist pause)")
     p.add_argument("--config", help="JSON settings file (see config.example.json)")
     p.add_argument("--dry-run", action="store_true", default=None, help="never touch the real pointer; only log actions")
     p.add_argument("--real", action="store_true", default=None, help="force real pointer control even if config has dry_run=true")
@@ -30,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--fourcc", choices=["MJPG", "YUY2", "auto"], help="pixel format to request")
     g = p.add_argument_group("model / offline test")
     g.add_argument("--model", help="path to hand_landmarker.task")
+    g.add_argument("--face-model", help="path to face_landmarker.task (for --head)")
     g.add_argument("--image", help="run one still image through the model and exit (no camera/mouse)")
     g = p.add_argument_group("control")
     g.add_argument("--mode", choices=["relative", "absolute", "velocity"], help="relative = touchpad-like, absolute = point to screen, velocity = hand offset from origin controls pointer speed")
@@ -62,6 +64,7 @@ def main(argv: Optional[list] = None) -> int:
         "backend": args.backend,
         "fourcc": args.fourcc,
         "model_path": args.model,
+        "face_model_path": args.face_model,
         "mode": args.mode,
         "sensitivity": args.sensitivity,
         "acceleration": args.acceleration,
@@ -102,13 +105,13 @@ def main(argv: Optional[list] = None) -> int:
 
         return run_gui(config_path=args.config)
 
-    from .app import run, run_image
+    from .app import run, run_head, run_image
 
     try:
         if args.image:
             result = run_image(cfg, args.image)
             return 0 if result.get("hand") else 1
-        summary = run(cfg)
+        summary = run_head(cfg) if args.head else run(cfg)
         return int(summary.get("exit_code", 0))
     except KeyboardInterrupt:
         return 0

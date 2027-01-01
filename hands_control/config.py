@@ -73,6 +73,8 @@ class Settings:
     verbose: bool = False
 
     # ---- head control backend: Enable Viacam (eViacam) --------------------
+    # (kept for backwards compatibility with v0.4.x configs; the GUI now uses
+    # the native enhanced head engine below instead of launching eViacam.exe)
     eviacam_path: str = ""             # empty = auto-detect (eviacam/eViacam.exe, dist/, installed locations)
     eviacam_x_speed: int = 10          # eViacam X axis speed (0..30)
     eviacam_y_speed: int = 10          # eViacam Y axis speed (0..30)
@@ -82,6 +84,28 @@ class Settings:
     eviacam_camera_mode: str = "640x480@30"  # EVIACAM_CAMERA_MODE; "" / "auto" = let eViacam negotiate
     eviacam_camera_backend: str = "auto"  # auto, dshow, msmf -> EVIACAM_CAMERA_BACKEND
     eviacam_adaptive: bool = True      # EVIACAM_CAMERA_ADAPTIVE: adaptive tracking resolution
+
+    # ---- enhanced head control (native, eViacam-inspired) -----------------
+    face_model_path: str = "models/face_landmarker.task"
+    head_start_enabled: bool = True    # start moving the pointer as soon as head control launches
+    head_gain_x: float = 2.5           # pointer screen-widths per frame-width of head movement
+    head_gain_y: float = 2.5           # pointer screen-heights per frame-height of head movement
+    head_acceleration: float = 0.4     # extra gain for faster head movement (0 = off)
+    head_min_cutoff: float = 1.0       # 1-Euro smoothing of the tracked nose point
+    head_beta: float = 0.5
+    head_deadzone: float = 0.002       # per-frame normalised motion below this is ignored
+    # blink / wink clicks
+    blink_enabled: bool = True
+    blink_min_ms: int = 200            # an eye closure shorter than this is ignored (default 200 ms)
+    blink_max_ms: int = 1500           # closures longer than this are ignored (0 = no limit)
+    blink_threshold: float = 0.60      # MediaPipe eyeBlink blendshape score considered closed
+    blink_both_action: str = "left_click"   # both eyes blink
+    blink_left_action: str = "left_click"   # only the left eye closes (wink)
+    blink_right_action: str = "right_click" # only the right eye closes (wink)
+    # hand gesture pause: open palm -> fist pauses; fist -> open palm resumes
+    head_hand_pause: bool = True
+    head_hand_frames: int = 2          # stable frames required to accept open/fist pose
+    head_hand_interval: int = 3        # run the hand model every N camera frames
 
     # ------------------------------------------------------------------
     def __post_init__(self) -> None:
@@ -138,6 +162,30 @@ class Settings:
             raise ValueError("eviacam_camera_backend must be auto, dshow or msmf")
         self.preview_always_on_top = bool(self.preview_always_on_top)
         self.eviacam_adaptive = bool(self.eviacam_adaptive)
+        self.head_start_enabled = bool(self.head_start_enabled)
+        self.face_model_path = str(self.face_model_path or "models/face_landmarker.task")
+        self.head_gain_x = float(max(0.1, min(20.0, self.head_gain_x)))
+        self.head_gain_y = float(max(0.1, min(20.0, self.head_gain_y)))
+        self.head_acceleration = float(max(0.0, min(3.0, self.head_acceleration)))
+        self.head_min_cutoff = float(max(0.05, min(10.0, self.head_min_cutoff)))
+        self.head_beta = float(max(0.0, min(5.0, self.head_beta)))
+        self.head_deadzone = float(max(0.0, min(0.05, self.head_deadzone)))
+        self.blink_enabled = bool(self.blink_enabled)
+        self.blink_min_ms = int(max(30, min(2000, self.blink_min_ms)))
+        self.blink_max_ms = int(max(0, self.blink_max_ms))
+        if self.blink_max_ms and self.blink_max_ms < self.blink_min_ms:
+            self.blink_max_ms = self.blink_min_ms
+        self.blink_max_ms = min(10000, self.blink_max_ms)
+        self.blink_threshold = float(max(0.2, min(0.98, self.blink_threshold)))
+        allowed = ("none", "left_click", "right_click", "double_click")
+        for field_name in ("blink_both_action", "blink_left_action", "blink_right_action"):
+            val = str(getattr(self, field_name) or "none").lower()
+            if val not in allowed:
+                raise ValueError(f"{field_name} must be one of {', '.join(allowed)}")
+            setattr(self, field_name, val)
+        self.head_hand_pause = bool(self.head_hand_pause)
+        self.head_hand_frames = int(max(1, min(10, self.head_hand_frames)))
+        self.head_hand_interval = int(max(1, min(10, self.head_hand_interval)))
         return self
 
     def to_dict(self) -> Dict[str, Any]:

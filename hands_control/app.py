@@ -9,12 +9,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import Settings
+from .face_tracker import FaceObservation, FaceTracker, FaceTrackerOptions
 from .gestures import Action, GestureEngine
+from .head_engine import BLINK_ACTIONS, HeadControlEngine, pose_from_hand
 from .landmarks import HAND_CONNECTIONS, HandObservation, extract_features, palm_center  # extract_features used by run_image
 from .mouse import BaseMouse, make_mouse
 from .tracker import HandTracker, TrackerOptions
 
-PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+def _resource_root() -> Path:
+    """Directory holding bundled models/tools (PyInstaller _MEIPASS when frozen)."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent.parent
+
+
+PACKAGE_ROOT = _resource_root()
 WINDOW_NAME = "hands_control - F8 pause/resume | F9 quit"
 
 
@@ -24,7 +33,14 @@ def _resolve_path(path_str: str) -> Path:
         return p
     if p.exists():
         return p.resolve()
-    return (PACKAGE_ROOT / p).resolve()
+    cand = PACKAGE_ROOT / p
+    if cand.exists():
+        return cand.resolve()
+    if getattr(sys, "frozen", False):
+        user = Path(sys.executable).resolve().parent / p
+        if user.exists():
+            return user.resolve()
+    return cand.resolve()
 
 
 def _screen_size(cfg: Settings) -> Tuple[int, int]:
@@ -411,6 +427,258 @@ def run(cfg: Settings) -> Dict[str, object]:
         "infer_avg_ms": round(sum(infer_times) / len(infer_times), 2) if infer_times else 0.0,
         "infer_p95_ms": round(sorted(infer_times)[max(0, int(len(infer_times) * 0.95) - 1)], 2) if infer_times else 0.0,
         "infer_max_ms": round(max(infer_times), 2) if infer_times else 0.0,
+        "frame_ms_avg": round(1000.0 * sum(frame_times) / len(frame_times), 2) if frame_times else 0.0,
+        "actions": dict(actions_count),
+        "exit_code": exit_code,
+    }
+    print("[summary] " + " ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+    return summary
+
+
+def _draw_head_preview(frame, face: Optional[FaceObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = "", hand_obs: Optional[HandObservation] = None, engine: Optional[HeadControlEngine] = None):
+    import cv2
+
+    view = cv2.flip(frame, 1) if mirror else frame.copy()
+    h, w = view.shape[:2]
+
+    def to_px(pt):
+        x = 1.0 - pt[0] if mirror else pt[0]
+        return int(round(x * (w - 1))), int(round(pt[1] * (h - 1)))
+
+    if hand_obs is not None:
+        pts = [to_px(p) for p in hand_obs.points]
+        for a, b in HAND_CONNECTIONS:
+            cv2.line(view, pts[a], pts[b], (150, 150, 150), 1, cv2.LINE_AA)
+        for p in pts:
+            cv2.circle(view, p, 2, (210, 210, 210), -1, cv2.LINE_AA)
+    if face is not None:
+        nose = to_px((face.nose_x, face.nose_y))
+        cv2.drawMarker(view, nose, (0, 220, 255), cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
+        cv2.circle(view, nose, 4, (0, 220, 255), -1, cv2.LINE_AA)
+        cv2.putText(view, "head", (min(w - 50, nose[0] + 10), max(50, nose[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1, cv2.LINE_AA)
+        # eye status indicators (green open / red closed) near the nose marker
+        bl = engine.last_blink_left if engine is not None else 0.0
+        br = engine.last_blink_right if engine is not None else 0.0
+        lc = engine.blink.left_closed if engine is not None else False
+        rc = engine.blink.right_closed if engine is not None else False
+        cv2.putText(view, f"L {'CLOSED' if lc else 'open'} {bl:.2f}   R {'CLOSED' if rc else 'open'} {br:.2f}", (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 220, 255), 1, cv2.LINE_AA)
+    banner = f"{state} | {fps:4.1f} fps | infer {infer_ms:4.1f} ms"
+    cv2.rectangle(view, (0, 0), (w, 28), (0, 0, 0), -1)
+    color = (0, 140, 255) if "PAUSED" in state or "pause" in state else (255, 255, 255)
+    cv2.putText(view, banner, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+    if legend:
+        cv2.putText(view, legend[:118], (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1, cv2.LINE_AA)
+    return view
+
+
+def run_head(cfg: Settings) -> Dict[str, object]:
+    """Enhanced eViacam-style head control (Face Landmarker + blink + fist pause)."""
+    cfg = cfg.validate()
+    cfg.screen_width, cfg.screen_height = _screen_size(cfg)
+    face_path = _resolve_path(cfg.face_model_path)
+    hand_path = _resolve_path(cfg.model_path)
+    face_tracker = FaceTracker(
+        FaceTrackerOptions(
+            model_path=str(face_path),
+            num_faces=1,
+            min_face_detection_confidence=cfg.min_detection_confidence,
+            min_face_presence_confidence=cfg.min_detection_confidence,
+            min_tracking_confidence=cfg.min_tracking_confidence,
+        )
+    )
+    hand_tracker: Optional[HandTracker] = None
+    if cfg.head_hand_pause:
+        hand_tracker = HandTracker(
+            TrackerOptions(
+                model_path=str(hand_path),
+                num_hands=1,
+                min_detection_confidence=cfg.min_detection_confidence,
+                min_tracking_confidence=cfg.min_tracking_confidence,
+            )
+        )
+
+    import cv2
+
+    cap = None
+    mouse: BaseMouse = make_mouse(cfg.dry_run)
+    actions_count: Counter = Counter()
+    frame_times: List[float] = []
+    infer_times: List[float] = []
+    hand_infer_times: List[float] = []
+    frames = 0
+    face_frames = 0
+    hand_check_frames = 0
+    hand_present_frames = 0
+    engine = HeadControlEngine(cfg)
+    state = "PAUSED (F8)" if not engine.enabled else "starting"
+    t_start = time.perf_counter()
+    last_status = t_start
+    prev_f8 = prev_f9 = False
+    exit_code = 0
+    t_stop = t_start
+    topmost_applied = False
+    short_action = {"none": "none", "left_click": "L-click", "right_click": "R-click", "double_click": "double-click"}
+    legend = (
+        f"blink>={cfg.blink_min_ms}ms: both={short_action.get(cfg.blink_both_action, cfg.blink_both_action)} "
+        f"left={short_action.get(cfg.blink_left_action, cfg.blink_left_action)} right={short_action.get(cfg.blink_right_action, cfg.blink_right_action)} | "
+        + ("fist=pause open=resume | " if cfg.head_hand_pause else "") + "F8 pause"
+    )
+    hand_every = max(1, int(cfg.head_hand_interval))
+    last_hand_obs: Optional[HandObservation] = None
+
+    try:
+        t_open0 = time.perf_counter()
+        cap, _first = _open_camera(cfg)
+        cfg.width_actual = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))  # type: ignore[attr-defined]
+        cfg.height_actual = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))  # type: ignore[attr-defined]
+        t_start = time.perf_counter()
+        last_status = t_start
+        startup_s = t_start - t_open0
+        print(
+            f"[hands_control] head control: camera {cfg.width_actual}x{cfg.height_actual} @ {cap.get(cv2.CAP_PROP_FPS):.1f} fps requested {cfg.capture_fps}, "
+            f"backend={getattr(cap, 'backend_name', cfg.backend)}, face_model={face_path.name}, hand_pause={cfg.head_hand_pause}, dry_run={cfg.dry_run} (startup {startup_s:.1f}s)",
+            flush=True,
+        )
+        print(
+            f"[hands_control] head: screen={cfg.screen_width}x{cfg.screen_height}, gain=({cfg.head_gain_x},{cfg.head_gain_y}), "
+            f"blink>={cfg.blink_min_ms}ms thr={cfg.blink_threshold}, mirror={cfg.mirror}",
+            flush=True,
+        )
+        if cfg.preview:
+            print("[hands_control] F8 = pause/resume, F9 = quit (or close the preview window)", flush=True)
+        else:
+            print("[hands_control] F8 = pause/resume, F9 = quit, Ctrl+C = quit", flush=True)
+
+        while True:
+            now = time.perf_counter()
+            if cfg.duration > 0 and now - t_start >= cfg.duration:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if now - t_start < 0.5:
+                    time.sleep(0.01)
+                    continue
+                print("[hands_control] camera read failed, stopping", flush=True)
+                exit_code = 2
+                break
+
+            if sys.platform == "win32" and cfg.hotkey_vk:
+                f8 = _key_down(cfg.hotkey_vk)
+                if f8 and not prev_f8 and time.perf_counter() - t_start > 0.3:
+                    acts = engine.set_enabled(not engine.enabled)
+                    mouse.apply(acts)
+                    print(f"[hands_control] {'RESUMED' if engine.enabled else 'PAUSED'} (F8)", flush=True)
+                prev_f8 = f8
+                if cfg.quit_hotkey_vk:
+                    f9 = _key_down(cfg.quit_hotkey_vk)
+                    if f9 and not prev_f9:
+                        prev_f9 = f9
+                        break
+                    prev_f9 = f9
+
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            t_infer0 = time.perf_counter()
+            face_obs = face_tracker.detect(rgb)
+            infer_ms = (time.perf_counter() - t_infer0) * 1000.0
+
+            hand_pose_this: Optional[str] = None
+            ran_hand = hand_tracker is not None and (frames % hand_every == 0)
+            if ran_hand:
+                t_h0 = time.perf_counter()
+                last_hand_obs = hand_tracker.detect(rgb, aspect=frame.shape[1] / float(frame.shape[0]))  # type: ignore[union-attr]
+                hand_infer_times.append((time.perf_counter() - t_h0) * 1000.0)
+                hand_check_frames += 1
+                if last_hand_obs is not None:
+                    hand_present_frames += 1
+                hand_pose_this = pose_from_hand(last_hand_obs, cfg)
+
+            t_now = time.perf_counter() - t_start
+            actions: List[Action] = engine.update(t_now, face_obs, hand_pose_this)
+            mouse.apply(actions)
+            for a in actions:
+                actions_count[a.kind] += 1
+            if cfg.verbose:
+                for a in actions:
+                    if a.kind != "move" or abs(a.dx) + abs(a.dy) >= 1.0:
+                        print(f"  [{t_now:8.3f}s] {a.kind} dx={a.dx:.2f} dy={a.dy:.2f} value={a.value:.1f}", flush=True)
+                if engine.last_blink_event:
+                    print(f"  [{t_now:8.3f}s] blink {engine.last_blink_event} (L={engine.last_blink_left:.2f} R={engine.last_blink_right:.2f})", flush=True)
+                if engine.last_hand_transition:
+                    print(f"  [{t_now:8.3f}s] hand {engine.last_hand_transition} (paused={engine.hand_paused})", flush=True)
+
+            frames += 1
+            if face_obs is not None:
+                face_frames += 1
+            state = engine.state
+            frame_times.append(time.perf_counter() - now)
+            infer_times.append(infer_ms)
+
+            if cfg.preview:
+                view = _draw_head_preview(
+                    frame, face_obs, state,
+                    1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0),
+                    infer_ms, cfg.mirror, legend, last_hand_obs, engine,
+                )
+                cv2.imshow(WINDOW_NAME, view)
+                if cfg.preview_always_on_top and not topmost_applied:
+                    topmost_applied = _set_preview_topmost(cv2)
+                    if topmost_applied:
+                        print("[hands_control] preview window pinned always-on-top", flush=True)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord("q")):
+                    break
+                try:
+                    if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except Exception:
+                    pass
+
+            status_now = time.perf_counter()
+            if cfg.log_interval > 0 and status_now - last_status >= cfg.log_interval:
+                el = status_now - t_start
+                recent_fps = frames / el if el > 0 else 0.0
+                avg_inf = sum(infer_times[-30:]) / max(1, len(infer_times[-30:]))
+                h_avg = (sum(hand_infer_times[-20:]) / len(hand_infer_times[-20:])) if hand_infer_times else 0.0
+                print(
+                    f"[status] t={el:5.1f}s frames={frames} eff_fps={recent_fps:4.1f} face_infer={avg_inf:5.1f}ms hand_infer={h_avg:5.1f}ms "
+                    f"face={100.0 * face_frames / max(1, frames):3.0f}% hand={100.0 * hand_present_frames / max(1, hand_check_frames):3.0f}% "
+                    f"state={state} blink=({engine.last_blink_left:.2f},{engine.last_blink_right:.2f}) actions={dict(actions_count)}",
+                    flush=True,
+                )
+                last_status = status_now
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        t_stop = time.perf_counter()
+        try:
+            mouse.release_all()
+        except Exception:
+            pass
+        if cap is not None:
+            cap.release()
+        face_tracker.close()
+        if hand_tracker is not None:
+            hand_tracker.close()
+        if cfg.preview:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+    elapsed = max(1e-6, t_stop - t_start)
+    summary: Dict[str, object] = {
+        "frames": frames,
+        "elapsed_s": round(elapsed, 3),
+        "loop_fps": round(frames / elapsed, 2) if elapsed > 0 else 0.0,
+        "face_frames": face_frames,
+        "face_pct": round(100.0 * face_frames / frames, 1) if frames else 0.0,
+        "hand_frames": hand_present_frames,
+        "hand_checks": hand_check_frames,
+        "infer_avg_ms": round(sum(infer_times) / len(infer_times), 2) if infer_times else 0.0,
+        "infer_p95_ms": round(sorted(infer_times)[max(0, int(len(infer_times) * 0.95) - 1)], 2) if infer_times else 0.0,
+        "infer_max_ms": round(max(infer_times), 2) if infer_times else 0.0,
+        "hand_infer_avg_ms": round(sum(hand_infer_times) / len(hand_infer_times), 2) if hand_infer_times else 0.0,
         "frame_ms_avg": round(1000.0 * sum(frame_times) / len(frame_times), 2) if frame_times else 0.0,
         "actions": dict(actions_count),
         "exit_code": exit_code,

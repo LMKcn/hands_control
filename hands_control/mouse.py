@@ -33,6 +33,9 @@ class BaseMouse:
     def right_click(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def double_click(self) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
     def scroll(self, delta: int) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
@@ -51,6 +54,8 @@ class BaseMouse:
                 self.left_up()
             elif a.kind == "right_click":
                 self.right_click()
+            elif a.kind == "double_click":
+                self.double_click()
             elif a.kind == "scroll":
                 self.scroll(int(a.value))
             else:  # pragma: no cover - defensive
@@ -80,6 +85,9 @@ class DryRunMouse(BaseMouse):
 
     def right_click(self) -> None:
         self.events.append(("right_click", 0.0, 0.0))
+
+    def double_click(self) -> None:
+        self.events.append(("double_click", 0.0, 0.0))
 
     def scroll(self, delta: int) -> None:
         self.events.append(("scroll", float(delta), 0.0))
@@ -156,6 +164,13 @@ class WindowsMouse(BaseMouse):
         self._event(MOUSEEVENTF_RIGHTDOWN)
         time.sleep(0.01)
         self._event(MOUSEEVENTF_RIGHTUP)
+
+    def double_click(self) -> None:
+        self._event(MOUSEEVENTF_LEFTDOWN)
+        self._event(MOUSEEVENTF_LEFTUP)
+        time.sleep(0.05)
+        self._event(MOUSEEVENTF_LEFTDOWN)
+        self._event(MOUSEEVENTF_LEFTUP)
 
     def scroll(self, delta: int) -> None:
         if delta:

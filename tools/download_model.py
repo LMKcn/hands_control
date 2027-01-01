@@ -1,7 +1,7 @@
-"""Download the MediaPipe Hand Landmarker model (hand_landmarker.task).
+"""Download the MediaPipe Hand / Face Landmarker models.
 
-The model is already committed under models/ so this is only needed if you
-deleted it or want to refresh it. Source: official MediaPipe model storage.
+The models are already committed under models/ so this is only needed if you
+deleted them or want to refresh them. Source: official MediaPipe model storage.
 """
 from __future__ import annotations
 
@@ -14,25 +14,35 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 DEFAULT_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+FACE_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
+FACE_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", default=str(ROOT / "models" / "hand_landmarker.task"))
-    ap.add_argument("--url", default=DEFAULT_URL)
-    ap.add_argument("--sha256", default=DEFAULT_SHA256, help="expected file hash ('' to skip)")
+    ap.add_argument("--model", choices=["hand", "face"], default="hand")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--url", default="")
+    ap.add_argument("--sha256", default=None, help="expected file hash ('' to skip)")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
-    out = Path(args.out)
+    if args.model == "face":
+        url = args.url or FACE_URL
+        sha = FACE_SHA256 if args.sha256 is None else args.sha256
+        out = Path(args.out) if args.out else ROOT / "models" / "face_landmarker.task"
+    else:
+        url = args.url or DEFAULT_URL
+        sha = DEFAULT_SHA256 if args.sha256 is None else args.sha256
+        out = Path(args.out) if args.out else ROOT / "models" / "hand_landmarker.task"
     if out.exists() and not args.force:
         print(f"model already exists: {out} ({out.stat().st_size} bytes)")
         return 0
     out.parent.mkdir(parents=True, exist_ok=True)
-    print(f"downloading {args.url} -> {out}")
-    urllib.request.urlretrieve(args.url, out)
+    print(f"downloading {url} -> {out}")
+    urllib.request.urlretrieve(url, out)
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     print(f"downloaded {out.stat().st_size} bytes, sha256={digest}")
-    if args.sha256 and digest.lower() != args.sha256.lower():
+    if sha and digest.lower() != sha.lower():
         print("ERROR: sha256 mismatch", file=sys.stderr)
         return 1
     return 0

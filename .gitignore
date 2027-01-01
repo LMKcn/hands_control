@@ -12,6 +12,8 @@ probe.txt
 eviacam-2.1.4.zip
 evicam_readme*.txt
 *.egg-info/
+build_exe/
+release/
 
 # local GUI settings written by the user (not the example config)
 config.json
