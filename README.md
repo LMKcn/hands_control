@@ -2,7 +2,7 @@
 
 用摄像头控制 Windows 鼠标：**手势隔空触控板（移动、左键点击/拖拽、右键、上下滚动）＋ 偏移速度模式（握拳张开定原点，手的偏移坐标当鼠标速度）＋ 头部控制（整合 Enable Viacam / eViacam）**。画面全部在本机处理，不上传云端。
 
-- 当前版本：**v0.4.0（新增偏移速度鼠标模式+死区；GUI 第四页签整合 eViacam 头部控制，2027-01-01）**
+- 当前版本：**v0.4.1（修复 eViacam 在工作区内找不到摄像头；3D+2D 双视图抗旋转误判；预览窗置顶选项，2027-01-01）**
 - 平台：Windows 10 / 11 x64
 - 技术栈：主机 Python 3.12+（实测 3.12.10 / 3.15.3）+ MediaPipe Tasks `HandLandmarker` 1.5.0（本地 CPU 推理，使用 2D 关键点 + 3D `hand_world_landmarks`）+ OpenCV 负责取流/预览；头部控制调用独立的 [eViacam r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2)（GPLv3，不随本仓库打包）
 - 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）；eViacam 为独立 GPLv3 程序
@@ -18,16 +18,18 @@
 | 拇指+食指捏合 → 左键：短捏松手=点击；按住或移动=拖拽；轻擦阈值不点击 | ✅ v0.3.0 改进 |
 | 快速捏合单帧通道：强捏合（≤`pinch_fast_on`）单帧即确认，缓解 30fps 下快捏漏检 | ✅ v0.3.0 |
 | 捏合比/指伸使用 MediaPipe 3D `hand_world_landmarks`（含 2D 回退），降低手倾斜/透视影响 | ✅ v0.3.0 |
+| **3D+2D 双视图共识**：3D 度量距离与 2D 投影同时认为指尖靠近才判捏合（取较大比值）；手指伸直取 3D/2D 任一伸直（OR）防止转动手腕时把张开手掌误判为握拳/捏合 | ✅ v0.4.1 |
 | 拇指+中指捏合 → 右键单击（每次捏合只触发一次） | ✅ 已实现 |
 | 食指+中指竖起（V 字）→ 滚动模式，上下移动手滚轮；水平移动不滚不点 | ✅ 已实现 |
 | 握拳 → 冻结指针（相当于手指离开触控板） | ✅ 已实现 |
 | 手移出画面 / 失焦 / F8 暂停 → 自动松开按住的左键（防粘键） | ✅ 已实现 |
 | 实时预览窗：骨架、当前手势、FPS、推理耗时 | ✅ 已实现 |
+| **预览窗置顶**：可勾选“预览窗固定在最上层（置顶）”（`preview_always_on_top` / `--preview-on-top`） | ✅ v0.4.1 |
 | 相对 / 绝对 / 偏移速度三种指针模式、灵敏度/加速度/阈值全部可配置 | ✅ v0.4.0 |
 | **Tkinter 控制台 GUI**：常用参数、灵敏度滑杆、映射增删改、保存/干跑/启动/暂停/停止、头部控制页签 | ✅ v0.4.0 |
 | **自定义手势 → 鼠标动作映射**：左键、右键、滚轮（跟随/向上/向下）、上移/下移/左移/右移、跟随手掌 | ✅ v0.2.0 |
 | 托盘图标、独立 exe、双手手势、横向滚动 | ⏳ 后续 |
-| **头部运动控制鼠标（eViacam）**：GUI 第四页签定位/写入独立配置/启动/停止；自动启用跟踪；可调 X/Y 速度、加速度、平滑度、停留点击时间、摄像头协商 | ✅ v0.4.0 接入 [eViacam r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2)（原生分辨率人脸光流，独立 GPLv3 程序） |
+| **头部运动控制鼠标（eViacam）**：GUI 第四页签定位/写入独立配置/启动/停止；自动启用跟踪；可调 X/Y 速度、加速度、平滑度、停留点击时间、摄像头协商；工作区内的运行时会自动复制到 `%LOCALAPPDATA%\hands_control\eviacam` 再启动，避开工作区 Low 完整性导致摄像头被拒 | ✅ v0.4.1 接入 [eViacam r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2)（原生分辨率人脸光流，独立 GPLv3 程序） |
 | 眼睛视线指向 | ⏳ 已调研 [EyeGestures](https://github.com/NativeSensors/EyeGestures)，见 `docs/RESEARCH.md`，暂未接入 |
 
 > 阶段定位：先把「隔空触控板」的核心手感跑通（移动 / 左键 / 拖拽 / 右键 / 滚轮 / 急停）。所有识别都在 `hands_control` 进程里完成，画面不落盘、不发网络请求。
@@ -58,6 +60,26 @@
 5. **握拳**：立即清除原点并进入待定点状态；再次张开时把当前手位设为新原点。**手离开摄像头画面**（或 F8 暂停、丢跟踪）同样立即停止移动并删除原点；重新出现后只张开手不会恢复原点，必须再次握拳→张开才会重设。点击/右键/滚轮等非握拳手势不会删除原点，松开后继续以同一原点计算速度（拖动中仍可移动）。
 
 调参建议：死区太小容易在原点附近抖动，太大则起步范围大；`velocity_deadzone` 0.04–0.10、`velocity_gain` 1.5–4.0 可按手型与屏幕大小微调。`velocity_gain` 单位是「屏宽/秒（归一化偏移 1.0 时）」。
+
+### 三种指针模式的区别（相对 / 绝对 / 偏移速度）
+
+| 模式 | 原理 | 手感 / 适用 | 注意 |
+|---|---|---|---|
+| `relative` 相对（触控板式，默认） | 每帧手掌在画面里的**位移增量** × `sensitivity`（快移时再加 `acceleration`）变成指针位移 | 像笔记本触控板：小幅精确移动、手回中后可继续累积；不看手掌在画面里的绝对位置 | 手停下指针就停；速度由手移动快慢决定；可配合张开手掌移动、捏合点击/拖拽 |
+| `absolute` 绝对（指向屏幕） | 手掌在画面中的**绝对位置**（按 `absolute_margin` 去掉四边后线性映射）直接对应屏幕坐标；第一帧 `warp` 到对应位置，之后发差值 `move` | 像把摄像头画面当触摸屏：手移到画面哪里指针就到屏幕哪里；大范围定位直观 | 摄像头视场有限，画面外的屏幕区域需要靠边缘映射；手自然抖动会直接传到指针；不是累积位移 |
+| `velocity` 偏移速度 | 握拳→张开把当前手位记为原点，手的**偏移坐标（扣死区后）当作速度**，偏移越大指针越快，方向由偏移方向决定 | 像虚拟摇杆：手保持在某偏移处指针持续移动，回到死区内就停；适合长距离巡航 | 只张开不定原点，必须握拳→张开；手离画面/暂停删原点；`velocity_gain` / `velocity_deadzone` 可调 |
+
+`relative` 与 `absolute` 由 `mode` 控制「跟随手掌移动（`move_follow`）」的算法；四向移动动作（`move_up/down/left/right`）仍按 `digital_speed × sensitivity` 连续移动。你当前主机 `config.json` 保存的是 `mode=absolute`；想回到更稳的触控板手感可在 GUI 点「相对（触控板）」，想试新手感点「偏移速度」。
+
+### v0.4.1：3D 距离测量与转腕防误判
+
+- **已有的 3D 测量**：MediaPipe HandLandmarker 的 `hand_world_landmarks` 是 21 个点的米制 3D 预测坐标（不是深度相机实测，是模型推断的 3D）；v0.3.0 起已经用它的 3D 欧氏距离计算捏合比与手指伸直，而不是只用 2D 像素距离。3D 欧氏距离在手腕刚性转动下保持不变（单测用旋转矩阵验证）。
+- **为什么仍会误判**：3D world landmarks 在极端手腕角度、遮挡或侧对镜头时会出现预测误差；2D 投影在手腕转向镜头时会被透视压缩（手指看起来变短→被当成握拳；拇指/食指投影靠近→被当成捏合）。只看其中一种都可能误判。
+- **v0.4.1 改为双视图共识**：
+  * **捏合**：`pinch_index/middle/ring/pinky` 取 3D 比值与 2D 比值的**较大者**（`max`）。也就是 3D 距离与 2D 投影都要足够近才判捏合；单看 3D 的噪声或单看 2D 的透视压缩都不能单独触发。真实捏合时指尖在 2D/3D 都几乎重合，仍然能触发（快速点击通道与 `pinch_on/pinch_off` 阈值含义不变，仍可按手感微调）。
+  * **伸指 / 握拳**：每根手指的 `extended` 取 3D 判定与 2D 判定的**逻辑或**（任一视图认为伸直就算伸直）。3D 预测把伸直手指误判为弯曲时，2D 仍能阻止整只手被当成握拳；真实握拳在 2D 和 3D 都表现为收起。
+  * 没有有效 3D world landmarks 时自动退回纯 2D，与旧行为一致。单测覆盖：3D 捏合但 2D 张开 → 拒绝；2D 压缩但 3D 张开 → 拒绝；3D/2D 都捏合 → 接收；3D 弯曲但 2D 伸直 → 不算握拳；双视图都收 → 握拳；刚性旋转 3D 坐标后捏合比/伸指判定不变。
+- **边界**：这是软件几何层面的抗旋转改进，无法消除模型在极端遮挡/完全侧对镜头时的手部检测误差；若真实手型下捏合变难触发，可把 GUI 的「捏合按下阈值」从 0.30 略调高到 0.32–0.36 再试。
 
 ## 三、快速开始
 
@@ -100,7 +122,7 @@ GUI 有四个页签，底部是保存与手势控制运行按钮，修改值后�
 
 | 页签 | 内容 |
 |---|---|
-| **控制与灵敏度** | 指针**相对 / 绝对 / 偏移速度**三种模式；灵敏度、加速度、静止平滑 `min_cutoff`、快速跟手 `beta`、四向移动速度、**偏移速度增益 `velocity_gain`、偏移死区范围 `velocity_deadzone`**；滚轮速度与自然方向、捏合按下/松开阈值、快速点击阈值 `pinch_fast_on`、左键点击/拖拽分离开关、拖拽启动按住时间/位移、捏合确认帧数、滚轮连续间隔；镜像、握拳冻结、启动即启用、实时预览、仅试运行等开关。**每个滑块右侧带可编辑数字框**：点击滑块后 ↑/→ 增加、↓/← 减少（Shift 为 5 倍步长），也可直接在数字框输入数值后按回车或移出焦点生效 |
+| **控制与灵敏度** | 指针**相对 / 绝对 / 偏移速度**三种模式；灵敏度、加速度、静止平滑 `min_cutoff`、快速跟手 `beta`、四向移动速度、**偏移速度增益 `velocity_gain`、偏移死区范围 `velocity_deadzone`**；滚轮速度与自然方向、捏合按下/松开阈值、快速点击阈值 `pinch_fast_on`、左键点击/拖拽分离开关、拖拽启动按住时间/位移、捏合确认帧数、滚轮连续间隔；镜像、握拳冻结、启动即启用、实时预览、**预览窗固定在最上层（置顶）**、仅试运行等开关。**每个滑块右侧带可编辑数字框**：点击滑块后 ↑/→ 增加、↓/← 减少（Shift 为 5 倍步长），也可直接在数字框输入数值后按回车或移出焦点生效 |
 | **手势 → 鼠标动作** | 表格列出当前映射；选中一行可载入下方编辑，或直接点「添加为新映射」/「更新选中」/「删除选中」/「恢复默认映射」。下拉框提供 10 种手势与 10 种鼠标动作（见下） |
 | **摄像头与高级** | 摄像头编号/分辨率/帧率/后端（dshow / msmf / auto / winrt）/像素格式、模型路径浏览、手部检测/跟踪置信度、绝对模式边缘留空、V 字进入滚轮确认帧数、状态日志间隔、逻辑屏宽高、verbose |
 | **头部控制（eViacam）** | 设置/自动检测 `eViacam.exe` 路径；启动与停止 eViacam 头部控制；X/Y 轴速度、加速度等级、平滑度、停留点击时间；摄像头协商模式（默认 `640x480@30`，可填 `auto`/`1280x720@30`/`1920x1080@60` 等）、采集后端（auto/dshow/msmf）、自适应追踪分辨率开关；显示 PID、日志文件与退出状态 |
@@ -111,12 +133,18 @@ GUI 有四个页签，底部是保存与手势控制运行按钮，修改值后�
 
 - 「控制与灵敏度」新增 `偏移速度增益`（0.20–8.00，步长 0.05）与 `偏移死区范围`（0.000–0.400，步长 0.005）滑块；使用方法见上文「偏移速度模式」。
 - 「头部控制（eViacam）」页签把 [eViacam](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2) 作为独立后端接入：点 `启动头部控制（eViacam）` 后，GUI 会
-  1. 按顺序寻找 exe：环境变量 `HANDS_CONTROL_EVIACAM` → 本页填写的路径 → 仓库 `eviacam\eViacam.exe` → 仓库 `dist\eViacam\eViacam.exe` 或 `dist\*eViacam*\...\eViacam.exe` → `%LOCALAPPDATA%\Programs\eViacam\eViacam.exe` → `%ProgramFiles%\eViacam\eViacam.exe`。没找到时给出下载地址；点「浏览…」可手动选，点「自动检测」清空手填路径重新查找。
+  1. 按顺序寻找 exe：环境变量 `HANDS_CONTROL_EVIACAM` → 本页填写的路径 → 仓库 `eviacam\eViacam.exe` → 仓库 `dist\eViacam\eViacam.exe` 或 `dist\*eViacam*\...\eViacam.exe` → `%LOCALAPPDATA%\hands_control\eviacam\eViacam.exe`（暂存）→ `%LOCALAPPDATA%\Programs\eViacam\eViacam.exe` → `%ProgramFiles%\eViacam\eViacam.exe`。没找到时给出下载地址；点「浏览…」可手动选，点「自动检测」清空手填路径重新查找。
   2. 把当前页签的 X/Y 速度、加速度、平滑度、停留点击时间写入项目根目录的独立配置 `eviacam-profile.ini`，以 `eViacam.exe -c eviacam-profile.ini` 启动（**不改注册表**，也不动你原有 eViacam 配置），配置中 `enabledAtStartup=1`、`runWizardAtStartup=0`，所以启动后自动开始头部跟踪；关闭点击音 `beepOnClick=0`。
   3. 通过环境变量把摄像头协商参数传给 eViacam：`EVIACAM_CAMERA_MODE`（默认 `640x480@30`，跳过约 1–2 分钟的多模式自动协商；填 `auto` 则不设置、由 eViacam 自动协商）、`EVIACAM_CAMERA_BACKEND`、`EVIACAM_CAMERA_ADAPTIVE=on/off`。
   4. 任务栏出现 Enable Viacam 窗口（小预览 320×240 + 顶部点击栏），状态区显示 PID；`停止头部控制` 会强制结束该 eViacam 进程并释放摄像头（eViacam 自己的关闭流程会弹确认框，所以这里不点它的关闭按钮）。高级项（点击栏类型、热键、跟踪框等）可在 eViacam 窗口的「配置」菜单调整；下次从本 GUI 启动时速度/加速度/平滑度/停留时间以本页为准。
 - **摄像头互斥**：手势控制与头部控制不能同时占用摄像头。启动头部控制会自动停掉正在运行的手势控制，启动手势控制也会自动停掉头部控制；反之停止后可立即启动另一个。
 - 仓库不打包 eViacam 二进制（GPLv3 独立程序，约 113 MB）；请从 [Release r2](https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2) 下载免安装 zip，把解压后的整个目录放到 `dist\eViacam\`（或任意位置后在页签里选 `eViacam.exe`）。安装版装到 `%LOCALAPPDATA%\Programs\eViacam` 也能自动检测。
+
+**v0.4.1 修复与选项**：
+
+- **eViacam 找不到摄像头（主机已复现并修复）**：主机上报错为 OpenCV `VIDEOIO(DSHOW): backend is generally available but can't be used to capture by index`。根因与 v0.2.1 的 WinRT helper 相同：DSH 工作区目录带 Low Mandatory Integrity Level，直接从 `dist\eViacam\` 启动的 eViacam 继承 Low 完整性，Windows 摄像头隐私策略拒绝其访问；手势控制的 Python 在 `%LOCALAPPDATA%\Python`（Medium）所以正常。现在 `eviacam.py` 的 `stage_runtime()` 在启动前把位于工作区内的 eViacam 运行目录复制到 `%LOCALAPPDATA%\hands_control\eviacam\`（由 Medium 完整性的 GUI/Python 创建，带 `.hands_control_stage.json` 缓存标记，源 exe 大小/mtime 改变才重新复制），再从暂存目录启动；安装在 `%LOCALAPPDATA%\Programs\eViacam` 或 Program Files 的副本在工作区外，直接原样使用。启动状态栏显示实际运行的 exe 路径。若你在 `config.json` 里把 `eviacam_camera_mode` 改成了 `auto`，自动协商在此摄像头上要约 1–2 分钟；建议用默认 `640x480@30`（约 8–10 秒就绪）。
+- **预览窗固定在最上层**：GUI「运行时选项」新增复选框「预览窗固定在最上层（置顶）」，对应配置 `preview_always_on_top`（默认 `false`）与命令行 `--preview-on-top`。开启后控制进程用 Win32 `SetWindowPos(HWND_TOPMOST)` 把 OpenCV 预览窗钉在其他窗口上方（非 Windows 回退 `cv2.WND_PROP_TOPMOST`），日志打印 `preview window pinned always-on-top`。
+- **3D 抗旋转防误判**：见上文「v0.4.1：3D 距离测量与转腕防误判」。
 
 底部按钮：`保存配置`、`另存为…`、`恢复默认参数`；右侧 `保存并启动控制`（真实鼠标）、`保存并干跑测试`（加 `--dry-run`，不碰真实鼠标）、`暂停 / 恢复 (F8)`、`停止 (F9)`。启动后控制进程在独立子进程运行，日志写入项目根目录 `hands_control-run.log`；GUI 状态栏显示 PID 与退出码。点击停止会发送 F9 让控制进程优雅退出并松开所有按住的按键。
 
@@ -176,6 +204,7 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | `wheel_repeat_s` | `0.12` | `wheel_up`/`wheel_down` 按住时自动重复间隔（秒） |
 | `capture_width/height/fps` | 640 / 480 / 30 | 采集参数；模型输入尺寸固定，640×480@30 延迟最低。本机主机摄像头实测所有模式上限 30fps（请求 60 只会得到 30 帧），设 `--fps 60` 不能提高实际采样率 |
 | `preview` / `dry_run` / `duration` | `true` / `false` / `0` | 预览窗 / 不注入真实鼠标 / 运行 N 秒后退出（用于基准测试） |
+| `preview_always_on_top` | `false` | 预览窗置顶（始终显示在最上层）；GUI 复选框或 `--preview-on-top` 开启 |
 
 头部控制（eViacam）相关字段（GUI 第四页签读写；缺失时用默认值，不影响旧配置）：
 
@@ -223,9 +252,20 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | **v0.3.0 主机摄像头/推理探测** | 640×480@30→30.0 fps；640×480 请求 60→仍 30.0 fps；1280×720@30→29.9 fps；1280×720 请求 60→仍 30.0 fps；请求 1920×1080→实际 1280×720@30；MediaPipe CPU 纯推理 avg 12.30 ms、P95 14.02 ms（40 帧） |
 | **v0.2.2 合并到主机唯一 Python 3.15.3 后实测** | 依赖装入主机 `pythoncore-3.15-64`（`numpy` 2.5.5→2.6.0、`opencv-contrib-python` 5.1.0.95、`mediapipe` 1.5.0）；65 项单测全过；`python -m hands_control --dry-run --no-preview --duration 8`：235 帧 / 8.0 s、**29.37 fps**、exit 0；`run_dry_run.cmd` 4 s：120 帧、**29.98 fps**、exit 0；`run_gui.cmd` 启动进程为 `AppData\Local\Python\bin\pythonw.exe -m hands_control --gui`；专用 `%LOCALAPPDATA%\hands_control\venv` 与工作区旧 `.venv` 已删除 |
 
+**v0.4.1 实测记录：**
+
+| 测试 | 结果 |
+|---|---|
+| 单元测试（主机 + win11test） | **109 项全过**（v0.4.1 新增 10 项：eViacam 工作区暂存复制/缓存复用/已暂存直接返回/工作区外安装版不复制/自动检测暂存目录、3D 旋转不变性、3D/2D 捏合与伸指共识 6 项、预览窗置顶配置与 CLI 1 项；原 99 项全部保留） |
+| eViacam 暂存启动实测（win11test） | 把 r2 运行目录复制到测试副本 `repo\dist\eViacam\` 后调用 `eviacam.launch(..., root=repo)`：实际启动路径 `C:\Users\dsh\AppData\Local\hands_control\eviacam\eviacam.exe`（暂存目录），PID 3528 存活 15 s；`%TEMP%\eviacam-camera.log` 显示 `trying DSHOW 640x480@30 MJPG` → `selected: backend=DSHOW capture=640x480 (measured 29.5 fps)` → `[tracker] tracking 640x480 ... [native]`；`stop_process` 后进程消失。暂存目录含 `.hands_control_stage.json` 缓存标记 |
+| 预览窗置顶实测（win11test，Tk 8.6 / OpenCV 5.1） | `preview_always_on_top=true` + `--preview-on-top` 运行 10 s dry-run：`[hands_control] preview window pinned always-on-top`；用 `GetWindowLongW(hwnd, GWL_EXSTYLE)` 查预览窗 `WS_EX_TOPMOST`：窗口出现后 +0.05/0.3/1.0/2.0 s 均为 `True`（exstyle `0x108`）；运行 301 帧 / 10.015 s、30.06 fps、exit 0 |
+| 3D 双视图与新相机链路（win11test） | 离线官方示例图 `sample1.jpg`：`world=True`、`pinch_index=0.56`、五指伸直判定正确；真实摄像头 dry-run 8 s：240 帧 / 8.003 s、**29.99 fps**、推理均值 15.31 ms、exit 0 |
+| **主机 eViacam 暂存修复实测**（2027-01-01 20:08） | 修复前用户主机的 `eviacam-run.log` 共 15 行 `WARN ... VIDEOIO(DSHOW): backend is generally available but can't be used to capture by index`（Low 完整性被摄像头隐私拒绝）；修复后用主机 Medium Python 调用 `eviacam.launch(root=工作区)`：源 `dist\eViacam\eViacam.exe`，实际启动 `C:\Users\LMK\AppData\Local\hands_control\eviacam\eviacam.exe`（PID 11868）；`%TEMP%\eviacam-camera.log` 出现 `camera frame 640x480, nominal 29.8 fps, preview 320x240, adaptive tracking on`、`[tracker] tracking 640x480 ... avg 1.58 ms/frame, 30.5 frames/s [native]` 随后 30.0–30.3 fps；进程存活 17 s 后由测试停止。主机 `config.json` 的 `eviacam_camera_mode` 已从 `auto` 重置为快速启动的 `640x480@30`（旧配置备份 `work\config-before-v0.4.1.json`） |
+
 **未验证 / 边界（如实说明）：**
 
-- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 99 项单元测试覆盖。v0.3.0 新默认阈值（`pinch_on=0.30`、`pinch_fast_on=0.22`、`pinch_commit_on=0.26`、`drag_hold_s=0.22`、`drag_move_px=18`）按 MediaPipe 样例与几何推算设定，未针对你的手型做标定；若仍偏松或偏紧可在 GUI 滑杆/数值框微调。
+- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 109 项单元测试覆盖。v0.3.0 新默认阈值（`pinch_on=0.30`、`pinch_fast_on=0.22`、`pinch_commit_on=0.26`、`drag_hold_s=0.22`、`drag_move_px=18`）按 MediaPipe 样例与几何推算设定，未针对你的手型做标定；若仍偏松或偏紧可在 GUI 滑杆/数值框微调。
+- **v0.4.1 3D 共识的实际手感未由真人摆姿势验证**：转动/侧对镜头时是否仍有极端误判需 LMK 实测；若捏合变难触发可略调高 `pinch_on`；若张开手仍被判握拳请把 `--dry-run --verbose` 日志或短视频表现反馈，我再针对性调 3D/2D 权重。
 - **v0.4.0 偏移速度手感的实机验证同样需要 LMK 亲手做**：自动化只验证了逻辑与离线预览。`velocity_gain=2.0`、`velocity_deadzone=0.06` 是保守起点；若觉得慢/快或易抖，在 GUI 调这两个滑杆后重试。测试中镜头前无人手，因此未做“真人手在速度模式下实际移动鼠标”的端到端观察；逻辑层已由合成关键点单测覆盖。
 - **eViacam 集成的边界**：本仓库只集成调用，不修改 eViacam 源码、不打包其二进制（GPLv3，113 MB 运行时）；首次使用需按上文下载 r2 zip 并解压到 `dist\eViacam\`。自动化已验证启动/自动启用/30fps 跟踪/强制停止/摄像头释放，但**头部控制的实际手感（X/Y 速度、加速度、平滑度、停留点击时间、点击栏）需 LMK 本人在真实摄像头前验收**；「停止头部控制」会强制终止 eViacam 进程（不弹它自带的退出确认框），eViacam 窗口内临时改的设置若未由本 GUI 重启不会被保留。`auto` 摄像头协商在测试链路上约 1–2 分钟，默认的 `640x480@30` 约 8–10 s。
 - 未测试 1280×720/1080p 采集下的本程序延迟（VM 直通链路只稳定给 640×480@30；MediaPipe 内部输入尺寸固定，预计推理耗时变化不大，主要增加取流/缩放开销）。
@@ -256,7 +296,7 @@ hands_control/
   landmarks.py             21 点手部几何：掌心/指伸/捏合/归一化
   filters.py               1-Euro 自适应低通滤波器
   gestures.py              可配置映射的触控板手势状态机（纯逻辑，可单测）
-  eviacam.py               头部控制后端：定位 eViacam.exe、生成 -c 独立 INI、摄像头环境变量、启动/停止
+  eviacam.py               头部控制后端：定位 eViacam.exe、工作区运行时暂存到 %LOCALAPPDATA%、生成 -c 独立 INI、摄像头环境变量、启动/停止
   mouse.py                 Windows 鼠标注入 + DryRun 记录器
   tracker.py               MediaPipe HandLandmarker 封装（本地推理）
   app.py                   采集循环、预览绘制、热键、统计
@@ -266,7 +306,7 @@ models/hand_landmarker.task  MediaPipe 手部关键点模型
 tools/download_model.py     模型下载与 SHA-256 校验
 tools/winrt_camera.cpp      WinRT MediaCapture 采集 helper 源码（C++/WinRT）
 tools/bin/winrt_camera.exe  预编译 helper（x64，约 191 KB；运行时复制到 %LOCALAPPDATA%\hands_control\bin）
-tests/                      99 项单元测试 + 合成手部关键点生成器
+tests/                      109 项单元测试 + 合成手部关键点生成器
 config.example.json         全量默认配置
 eviacam-profile.ini         由 GUI 启动 eViacam 时生成的独立配置（已 gitignore；eViacam 退出时会回写）
 eviacam-run.log             eViacam 子进程输出（已 gitignore）
@@ -297,7 +337,7 @@ run_gui.cmd                 启动图形控制台
 python -m unittest discover -s tests -v
 ```
 
-不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、WinRT helper 暂存路径、单图/摄像头/命令测试共 65 项；v0.3 增至 73 项；**v0.4 新增 26 项共 99 项**：偏移速度模式（原点设定/重置/删除、死区、方向/镜像、速度比例、非握拳手势保留原点、配置与 CLI）与 eViacam 集成（INI 内容与钳制、环境变量覆盖、exe 路径查找优先级、子进程终止）。
+不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、WinRT helper 暂存路径、单图/摄像头/命令测试共 65 项；v0.3 增至 73 项；v0.4 新增 26 项共 99 项；**v0.4.1 新增 10 项共 109 项**：eViacam 工作区 Low 完整性暂存（复制/缓存/已暂存/外部安装版/查找暂存目录）、3D 距离旋转不变性、3D/2D 捏合与伸指共识、预览窗置顶配置与 CLI。
 
 真实模型/摄像头自检：
 

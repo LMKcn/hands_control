@@ -42,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-freeze-fist", action="store_true", default=None, help="do not freeze the pointer on a closed fist")
     g = p.add_argument_group("runtime")
     g.add_argument("--no-preview", action="store_true", default=None, help="do not open the preview window")
+    g.add_argument("--preview-on-top", action="store_true", default=None, help="keep the preview window always on top (Windows)")
     g.add_argument("--start-paused", action="store_true", default=None, help="start disabled; press F8 to enable")
     g.add_argument("--duration", type=float, help="stop after N seconds (0 = until quit)")
     g.add_argument("--log-interval", type=float, help="seconds between status lines (0 = quiet)")
@@ -82,6 +83,8 @@ def main(argv: Optional[list] = None) -> int:
         overrides["freeze_fist"] = False
     if args.no_preview:
         overrides["preview"] = False
+    if args.preview_on_top:
+        overrides["preview_always_on_top"] = True
     if args.start_paused:
         overrides["start_enabled"] = False
 

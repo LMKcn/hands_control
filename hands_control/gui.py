@@ -294,6 +294,7 @@ class HandsControlGUI:
         row = self._add_check(opts, row, "启动后立即启用控制（不勾选 = 先暂停，按 F8 开始）", "start_enabled", col=0, span=2)
         ttk.Checkbutton(opts, text="显示实时预览窗（骨架+状态）", variable=self._bool_var("preview")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
         ttk.Checkbutton(opts, text="仅试运行（不控制真实鼠标）", variable=self._bool_var("dry_run")).grid(row=row, column=1, sticky="w", padx=6, pady=4)
+        ttk.Checkbutton(opts, text="预览窗固定在最上层（置顶）", variable=self._bool_var("preview_always_on_top")).grid(row=row, column=2, sticky="w", padx=6, pady=4)
         ttk.Label(
             tab,
             text="调参提示：点击滑块后可用方向键微调（↑/→ 增加，↓/← 减少；按住 Shift 步长 ×5），右侧数字框可直接输入数值或点上下箭头；回车/移出焦点生效。所有参数改动需点“保存配置”或启动时自动保存。\n"
@@ -839,14 +840,15 @@ class HandsControlGUI:
             self._stop()
         try:
             self._eviacam_log = open(EVIACAM_LOG, "w", encoding="utf-8")
-            self.eviacam_proc = eviacam_backend.launch(exe, self.settings, EVIACAM_PROFILE, log_file=self._eviacam_log)
+            self.eviacam_proc = eviacam_backend.launch(exe, self.settings, EVIACAM_PROFILE, log_file=self._eviacam_log, root=ROOT)
         except Exception as e:
             self._close_eviacam_log()
             messagebox.showerror("启动失败", f"无法启动 eViacam：\n{e}")
             return
         self._eviacam_manual_stop = False
         self._set_eviacam_running_ui(True)
-        self.eviacam_status_var.set(f"头部控制运行中：PID={self.eviacam_proc.pid}，程序：{exe}。摄像头协商与跟踪日志：{EVIACAM_LOG.name}")
+        launched = getattr(self.eviacam_proc, "eviacam_exe", str(exe))
+        self.eviacam_status_var.set(f"头部控制运行中：PID={self.eviacam_proc.pid}，程序：{launched}。摄像头协商与跟踪日志：{EVIACAM_LOG.name}")
         self.status_var.set(f"已启动头部控制（eViacam，PID={self.eviacam_proc.pid}）。任务栏出现 Enable Viacam 窗口后即可用头部控制鼠标。")
         self.root.after(500, self._poll_eviacam)
 

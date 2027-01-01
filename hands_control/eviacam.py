@@ -8,10 +8,16 @@ settings are untouched) and launches it with tracking enabled at startup.
 
 Only the Python standard library is used here, so the module is unit-testable
 without a camera or a display.
+
+On the host the DSH workspace has a Low Mandatory Integrity Level label, which
+makes Windows deny camera access to children started from inside it; the
+runtime is therefore staged into %LOCALAPPDATA%\\hands_control\\eviacam first.
 """
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +26,7 @@ from typing import Dict, MutableMapping, Optional
 
 PROFILE_NAME = "eviacam-profile.ini"
 LOG_NAME = "eviacam-run.log"
+STAGE_MARKER = ".hands_control_stage.json"
 DOWNLOAD_URL = "https://github.com/LMKcn/eviacam/releases/tag/v2.1.4-win64-1080p60-r2"
 CAMERA_MODES = ["640x480@30", "1280x720@30", "1920x1080@30", "1920x1080@60", "auto"]
 CAMERA_BACKENDS = ["", "auto", "dshow", "msmf"]
@@ -102,6 +109,7 @@ def _exe_candidates(root: Path, configured: str, env: Dict[str, str]):
             yield p
     local = env.get("LOCALAPPDATA", "")
     if local:
+        yield Path(local) / "hands_control" / "eviacam" / "eViacam.exe"
         yield Path(local) / "Programs" / "eViacam" / "eViacam.exe"
         yield Path(local) / "Programs" / "eViacam" / "bin" / "eViacam.exe"
     for key in ("ProgramFiles", "ProgramFiles(x86)"):
@@ -128,18 +136,82 @@ def find_eviacam_exe(root, configured: str = "", env: Optional[Dict[str, str]] =
     return None
 
 
-def launch(exe, cfg, profile_path, log_file=None, root=None) -> subprocess.Popen:
-    """Start eViacam with the generated profile and camera environment."""
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def stage_runtime(exe, root=None, env: Optional[Dict[str, str]] = None) -> Path:
+    """Copy the eViacam runtime to a Medium-integrity location when needed.
+
+    The DSH workspace directory on the host carries a Low Mandatory Integrity
+    Level label. Processes started straight from ``<repo>\\dist\\eViacam``
+    inherit Low integrity and Windows refuses camera access (OpenCV reports
+    "VIDEOIO(DSHOW): backend is generally available but can't be used to
+    capture by index"). Copying the runtime into
+    ``%LOCALAPPDATA%\\hands_control\\eviacam`` from the Medium-integrity GUI /
+    Python process gives the child normal integrity, just like the WinRT
+    helper staging. Installed copies outside the repository are used as-is.
+    """
     exe_p = Path(exe).resolve()
+    env_map = dict(os.environ) if env is None else env
+    local = env_map.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    dest_dir = Path(local) / "hands_control" / "eviacam"
+    dest_exe = dest_dir / exe_p.name
+    try:
+        if dest_exe.is_file() and dest_exe.resolve() == exe_p:
+            return exe_p
+    except OSError:
+        pass
+    if root is not None and not _is_under(exe_p, Path(root)):
+        return exe_p  # installed outside the low-integrity workspace
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    marker = dest_dir / STAGE_MARKER
+    try:
+        st = exe_p.stat()
+        state = {"source": str(exe_p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    except OSError:
+        state = None
+    if state is not None and dest_exe.is_file():
+        try:
+            if json.loads(marker.read_text(encoding="utf-8")) == state:
+                return dest_exe
+        except Exception:
+            pass
+    shutil.copytree(exe_p.parent, dest_dir, dirs_exist_ok=True)
+    if state is not None:
+        try:
+            marker.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
+    return dest_exe
+
+
+def launch(exe, cfg, profile_path, log_file=None, root=None) -> subprocess.Popen:
+    """Start eViacam with the generated profile and camera environment.
+
+    Runtimes located inside the workspace are staged to %LOCALAPPDATA% first
+    so the child does not inherit the workspace's Low integrity label.
+    """
+    exe_p = Path(exe).resolve()
+    launch_exe = stage_runtime(exe_p, root=root)
     profile_p = write_profile(profile_path, cfg)
     kwargs = {
-        "cwd": str(exe_p.parent),
+        "cwd": str(launch_exe.parent),
         "env": camera_env(cfg),
         "stdin": subprocess.DEVNULL,
         "stdout": log_file if log_file is not None else subprocess.DEVNULL,
         "stderr": subprocess.STDOUT if log_file is not None else subprocess.DEVNULL,
     }
-    return subprocess.Popen([str(exe_p), "-c", str(profile_p)], **kwargs)
+    proc = subprocess.Popen([str(launch_exe), "-c", str(profile_p)], **kwargs)
+    try:
+        proc.eviacam_exe = str(launch_exe)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return proc
 
 
 def stop_process(proc, timeout: float = 3.0) -> None:

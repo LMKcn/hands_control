@@ -51,6 +51,13 @@ class ConfigTests(unittest.TestCase):
     def test_winrt_backend_is_accepted(self):
         self.assertEqual(Settings(backend="winrt").validate().backend, "winrt")
 
+    def test_preview_always_on_top_defaults_false_and_cli_flag(self):
+        self.assertFalse(Settings().validate().preview_always_on_top)
+        self.assertTrue(Settings(preview_always_on_top=True).validate().preview_always_on_top)
+        a = build_parser().parse_args(["--preview-on-top"])
+        self.assertTrue(a.preview_on_top)
+        self.assertEqual(main(["--preview-on-top", "--print-config"]), 0)
+
     def test_clamping(self):
         s = Settings(capture_width=10, capture_height=99999, press_frames=0).validate()
         self.assertGreaterEqual(s.capture_width, 160)

@@ -66,6 +66,7 @@ class Settings:
     quit_hotkey_vk: int = 0x78        # F9: quit (also Ctrl+C, or Esc/Q in preview)
     start_enabled: bool = True
     preview: bool = True
+    preview_always_on_top: bool = False  # keep the OpenCV preview window above all other windows
     dry_run: bool = False             # never touch the real pointer
     duration: float = 0.0             # seconds; 0 = run until quit
     log_interval: float = 2.0         # seconds between status lines; 0 = quiet
@@ -135,6 +136,8 @@ class Settings:
         self.eviacam_camera_backend = str(self.eviacam_camera_backend or "auto").strip().lower()
         if self.eviacam_camera_backend not in ("dshow", "msmf", "auto"):
             raise ValueError("eviacam_camera_backend must be auto, dshow or msmf")
+        self.preview_always_on_top = bool(self.preview_always_on_top)
+        self.eviacam_adaptive = bool(self.eviacam_adaptive)
         return self
 
     def to_dict(self) -> Dict[str, Any]:

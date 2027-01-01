@@ -129,21 +129,37 @@ def extract_features(points: Sequence[Point], aspect: float, world_points: Optio
         raise ValueError(f"expected 21 hand landmarks, got {len(points)}")
     px, py = palm_center(points)
     use_world = world_points is not None and len(world_points) == 21
+    # 2D projection metrics are always available. They are exact in the image
+    # plane but foreshorten when the wrist is rotated towards the camera
+    # (fingers look shorter => false fist; thumb/index look closer => false
+    # pinch).
+    size2d = palm_size(points, aspect)
+    pinch2d = {tip: pinch_ratio(points, aspect, tip) for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
+    ext2d = {name: finger_extended(points, aspect, name) for name in FINGER_JOINTS}
+    size = size2d
+    pinch = pinch2d
+    ext = ext2d
     if use_world:
         wp = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in world_points]
         size3 = distance3(wp[WRIST], wp[MIDDLE_MCP])
-        if not math.isfinite(size3) or size3 < 1e-6:
+        if not all(math.isfinite(c) for p in wp for c in p) or not math.isfinite(size3) or size3 < 1e-6:
             use_world = False
     if use_world:
         size = size3
-        pinch = {tip: distance3(wp[THUMB_TIP], wp[tip]) / size for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
-        ext = {}
+        pinch3d = {tip: distance3(wp[THUMB_TIP], wp[tip]) / size for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
+        ext3d = {}
         for name, (_, pip, tip) in FINGER_JOINTS.items():
-            ext[name] = distance3(wp[WRIST], wp[tip]) > distance3(wp[WRIST], wp[pip]) * FINGER_EXTENDED_RATIO
-    else:
-        size = palm_size(points, aspect)
-        pinch = {tip: pinch_ratio(points, aspect, tip) for tip in (INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)}
-        ext = {name: finger_extended(points, aspect, name) for name in FINGER_JOINTS}
+            ext3d[name] = distance3(wp[WRIST], wp[tip]) > distance3(wp[WRIST], wp[pip]) * FINGER_EXTENDED_RATIO
+        # Rotating the wrist should not turn a naturally open palm into a
+        # pinch or a fist:
+        #  * pinch is accepted only when both the metric 3D tips AND their 2D
+        #    projection are close (max of the two ratios). A single modality
+        #    glitch (3D noise or 2D foreshortening) can no longer trigger it.
+        #  * a finger counts as extended when either the 3D or the 2D view says
+        #    it is straight (logical OR), so 3D noise cannot fold a whole open
+        #    hand into a false fist; a real fist is folded in both views.
+        pinch = {tip: max(pinch3d[tip], pinch2d[tip]) for tip in pinch3d}
+        ext = {name: bool(ext3d[name] or ext2d[name]) for name in FINGER_JOINTS}
     return HandFeatures(
         palm_x=px,
         palm_y=py,

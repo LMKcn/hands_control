@@ -56,6 +56,34 @@ def _key_down(vk: int) -> bool:
         return False
 
 
+def _set_preview_topmost(cv2, window_name: str = WINDOW_NAME) -> bool:
+    """Pin the OpenCV preview window above all other windows (Windows)."""
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            user32.FindWindowW.restype = ctypes.c_void_p
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = ctypes.c_int
+            hwnd = user32.FindWindowW(None, window_name)
+            if hwnd:
+                HWND_TOPMOST = ctypes.c_void_p(-1)
+                SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+                if user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE):
+                    return True
+        except Exception:
+            pass
+    try:
+        if hasattr(cv2, "WND_PROP_TOPMOST"):
+            cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 1)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _open_camera(cfg: Settings):
     import cv2
 
@@ -242,6 +270,7 @@ def run(cfg: Settings) -> Dict[str, object]:
     exit_code = 0
     t_stop = t_start
     legend = _mapping_legend(cfg)
+    topmost_applied = False
 
     try:
         t_open0 = time.perf_counter()
@@ -330,6 +359,10 @@ def run(cfg: Settings) -> Dict[str, object]:
                     deadzone=cfg.velocity_deadzone if cfg.mode == "velocity" else 0.0,
                 )
                 cv2.imshow(WINDOW_NAME, view)
+                if cfg.preview_always_on_top and not topmost_applied:
+                    topmost_applied = _set_preview_topmost(cv2)
+                    if topmost_applied:
+                        print("[hands_control] preview window pinned always-on-top", flush=True)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):
                     break
