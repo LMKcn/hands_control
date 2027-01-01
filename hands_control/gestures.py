@@ -12,6 +12,15 @@ reproduces the v0.1 touchpad:
   * V sign (v_sign)                -> wheel_follow (vertical hand motion = wheel)
   * closed fist                    -> implicit freeze when it has no binding
 
+Pointer movement has three modes (Settings.mode):
+  * relative : touchpad-like palm displacement (1-Euro filtered).
+  * absolute : palm position maps directly onto the screen.
+  * velocity : "offset stick" mode. Closing the fist and opening the hand
+    again sets the current palm position as the origin; the palm offset from
+    that origin (after a per-axis dead zone) is used as the pointer *speed*.
+    Losing the hand (or pausing) stops motion and forgets the origin, so a new
+    fist -> open gesture is required to set it again.
+
 Extra bindings can be added in the GUI, e.g.::
 
     point          -> move_up      (hold index pointed up? any pose works)
@@ -32,7 +41,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .config import Settings
 from .filters import OneEuroFilter
@@ -94,6 +103,9 @@ class GestureEngine:
         self._last_move_t: Optional[float] = None
         self._last_update_t: Optional[float] = None
         self._prev_scroll_y: Optional[float] = None
+        # velocity mode: origin in filtered raw-image coordinates (0..1)
+        self.velocity_origin: Optional[Tuple[float, float]] = None
+        self._velocity_armed: bool = False   # a fist was seen; next open hand sets the origin
 
     # ------------------------------------------------------------------ helpers
     def _reset_motion(self) -> None:
@@ -114,6 +126,9 @@ class GestureEngine:
         self.scroll_accum = 0.0
         self._prev_scroll_y = None
         self._reset_motion()
+        # Losing the hand / pausing / re-enabling always forgets the origin.
+        self.velocity_origin = None
+        self._velocity_armed = False
 
     def _release_left(self, actions: List[Action]) -> None:
         if self.left_down:
@@ -223,9 +238,15 @@ class GestureEngine:
             return "drag / left down"
         if self._pending is not None:
             return "pinch (tap/drag)"
+        if self.cfg.mode == "velocity" and self.features.is_fist:
+            return "fist (reset origin)"
         active = [st.mapping.action for st in self._states if st.active]
         if "right_button" in active:
             return "right pinch"
+        if self.cfg.mode == "velocity" and "move_follow" in active:
+            if self.velocity_origin is not None:
+                return "move (velocity)"
+            return "velocity (fist-open to set origin)"
         names = {
             "move_follow": "move",
             "move_up": "move up",
@@ -267,6 +288,12 @@ class GestureEngine:
 
         f = extract_features(observation.points, observation.aspect, observation.world_points)
         self.features = f
+
+        # Velocity mode reset gesture: any closed fist forgets the origin and
+        # arms the next open-hand frame to record a new one.
+        if f.is_fist:
+            self.velocity_origin = None
+            self._velocity_armed = True
 
         # per-frame dt for continuous directional actions
         if self._last_update_t is None:
@@ -387,6 +414,9 @@ class GestureEngine:
             self._reset_motion()
             return actions
 
+        if cfg.mode == "velocity":
+            return self._move_velocity(actions, f, t)
+
         fx = self._fx(f.palm_x, t)
         fy = self._fy(f.palm_y, t)
 
@@ -414,6 +444,61 @@ class GestureEngine:
         dy_px = dy_n * cfg.screen_height * gain
         if abs(dx_px) >= 0.01 or abs(dy_px) >= 0.01:
             actions.append(Action("move", dx=dx_px, dy=dy_px))
+        return actions
+
+    def _move_velocity(self, actions: List[Action], f: HandFeatures, t: float) -> List[Action]:
+        """Offset-as-velocity pointer mode.
+
+        * The origin is recorded only on the first open-hand frame after a
+          fist (closing the fist clears it). Without an origin nothing moves.
+        * Offset from the origin (mirrored so user-right = +x, user-down = +y)
+          is converted to pointer velocity: each axis first loses the dead
+          zone, then the remainder is multiplied by velocity_gain and the
+          screen size, and finally integrated over dt.
+        * Losing the hand, pausing or losing tracking hits _reset_transient()
+          which deletes both the origin and the armed flag.
+        """
+        cfg = self.cfg
+        if f.is_fist:
+            # Dragging with the left button held keeps follow enabled; a fist
+            # must still never create an origin.
+            self._reset_motion()
+            return actions
+        if self.velocity_origin is None:
+            if self._velocity_armed:
+                self._fx.reset()
+                self._fy.reset()
+                fx = self._fx(f.palm_x, t)
+                fy = self._fy(f.palm_y, t)
+                self.velocity_origin = (fx, fy)
+                self._velocity_armed = False
+                self._last_move_t = t
+            return actions
+
+        fx = self._fx(f.palm_x, t)
+        fy = self._fy(f.palm_y, t)
+        if self._last_move_t is None:
+            self._last_move_t = t
+            return actions
+        dt = t - self._last_move_t
+        if dt <= 1e-4 or dt > 0.5:
+            dt = 1.0 / 30.0
+        self._last_move_t = t
+
+        ox = fx - self.velocity_origin[0]
+        oy = fy - self.velocity_origin[1]
+        if cfg.mirror:
+            ox = -ox
+        dz = cfg.velocity_deadzone
+        ex = 0.0 if abs(ox) <= dz else math.copysign(abs(ox) - dz, ox)
+        ey = 0.0 if abs(oy) <= dz else math.copysign(abs(oy) - dz, oy)
+        # offset (frame fractions) -> velocity (screen fractions / second)
+        vx = ex * cfg.velocity_gain * cfg.screen_width
+        vy = ey * cfg.velocity_gain * cfg.screen_height
+        dx = vx * dt
+        dy = vy * dt
+        if abs(dx) >= 0.01 or abs(dy) >= 0.01:
+            actions.append(Action("move", dx=dx, dy=dy))
         return actions
 
     def _update_left_tap_drag(self, t: float, f: HandFeatures, left_wanted: bool, left_mapping, actions: List[Action]) -> None:

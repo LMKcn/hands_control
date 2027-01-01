@@ -10,10 +10,14 @@ src-upstream/
 work/
 probe.txt
 eviacam-2.1.4.zip
+evicam_readme*.txt
 *.egg-info/
 
 # local GUI settings written by the user (not the example config)
 config.json
+
+# generated eViacam profile passed via -c (eViacam writes it back on exit)
+eviacam-profile.ini
 
 # local runtime outputs
 *.log

@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .config import Settings
 from .gestures import Action, GestureEngine
-from .landmarks import HAND_CONNECTIONS, HandObservation, extract_features  # extract_features used by run_image
+from .landmarks import HAND_CONNECTIONS, HandObservation, extract_features, palm_center  # extract_features used by run_image
 from .mouse import BaseMouse, make_mouse
 from .tracker import HandTracker, TrackerOptions
 
@@ -133,7 +133,7 @@ def _open_camera(cfg: Settings):
     raise RuntimeError("could not open camera" + (last_error or ": unknown error"))
 
 
-def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = ""):
+def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps: float, infer_ms: float, mirror: bool, legend: str = "", origin: Optional[Tuple[float, float]] = None, deadzone: float = 0.0):
     import cv2
 
     view = cv2.flip(frame, 1) if mirror else frame.copy()
@@ -171,6 +171,18 @@ def _draw_preview(frame, observation: Optional[HandObservation], state: str, fps
             cv2.line(view, pts[4], pts[12], (255, 0, 255), 1, cv2.LINE_AA)
         if state.startswith("scroll"):
             cv2.arrowedLine(view, (w - 40, h // 2), (w - 40, h // 2 - 40), (0, 220, 255), 2, tipLength=0.3)
+        # Velocity mode: show the origin, its dead-zone box and the current
+        # offset vector (origin -> palm) so the user can see what drives speed.
+        if origin is not None:
+            ox, oy = to_px(origin)
+            palm = to_px(palm_center(observation.points))
+            if deadzone > 0:
+                dx_px = int(round(deadzone * (w - 1)))
+                dy_px = int(round(deadzone * (h - 1)))
+                cv2.rectangle(view, (max(0, ox - dx_px), max(0, oy - dy_px)), (min(w - 1, ox + dx_px), min(h - 1, oy + dy_px)), (0, 200, 255), 1, cv2.LINE_AA)
+            cv2.line(view, (ox, oy), palm, (0, 200, 255), 2, cv2.LINE_AA)
+            cv2.drawMarker(view, (ox, oy), (0, 200, 255), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+            cv2.putText(view, "origin", (min(w - 60, ox + 8), max(40, oy - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 200, 255), 1, cv2.LINE_AA)
 
     banner = f"{state} | {fps:4.1f} fps | infer {infer_ms:4.1f} ms"
     cv2.rectangle(view, (0, 0), (w, 28), (0, 0, 0), -1)
@@ -195,6 +207,8 @@ def _mapping_legend(cfg: Settings) -> str:
     parts = [f"{short_g.get(m.gesture, m.gesture)}: {short_a.get(m.action, m.action)}" for m in cfg.gesture_map if m.enabled]
     if cfg.freeze_fist and not any(m.enabled and m.gesture == "fist" for m in cfg.gesture_map):
         parts.append("fist: freeze")
+    if cfg.mode == "velocity":
+        parts.append(f"velocity: fist-open=origin dz={cfg.velocity_deadzone:.2f}")
     parts.append("F8 pause")
     return " | ".join(parts)
 
@@ -308,7 +322,13 @@ def run(cfg: Settings) -> Dict[str, object]:
             infer_times.append(infer_ms)
 
             if cfg.preview:
-                view = _draw_preview(frame, observation, state, 1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0), infer_ms, cfg.mirror, legend)
+                view = _draw_preview(
+                    frame, observation, state,
+                    1000.0 / max(1e-3, (time.perf_counter() - now) * 1000.0),
+                    infer_ms, cfg.mirror, legend,
+                    origin=engine.velocity_origin if cfg.mode == "velocity" else None,
+                    deadzone=cfg.velocity_deadzone if cfg.mode == "velocity" else 0.0,
+                )
                 cv2.imshow(WINDOW_NAME, view)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):

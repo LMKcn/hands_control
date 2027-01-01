@@ -1,13 +1,17 @@
 """Tkinter settings & launcher GUI for hands_control.
 
 Tabs:
-  1. 控制与灵敏度   - pointer mode, sensitivity/acceleration, smoothing, wheel,
-                      pinch thresholds, runtime checkboxes.
+  1. 控制与灵敏度   - gesture pointer mode (relative / absolute / velocity
+                      offset-speed with dead zone), sensitivity/acceleration,
+                      smoothing, wheel, pinch thresholds, runtime checkboxes.
   2. 手势 → 鼠标动作 - editable mapping table: add / update / delete arbitrary
                       gesture -> mouse action pairs (left button, right button,
                       wheel up/down/follow, move up/down/left/right, follow palm).
   3. 摄像头与高级   - camera capture mode, model path, confidence thresholds,
                       absolute-mode margin, wheel repeat rate, screen size.
+  4. 头部控制（eViacam） - locate/launch/stop the eViacam head-tracking backend
+                      with an isolated profile (tracking enabled at startup)
+                      and its motion / dwell-click settings.
 
 Bottom bar: save / save as / reset, then "干跑测试" (dry-run, never touches the
 real mouse), "启动控制" (real), "暂停/恢复(F8)" and "停止(F9)". Settings are
@@ -32,26 +36,42 @@ from tkinter import font as tkfont
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from . import eviacam as eviacam_backend
 from .config import Settings, load_settings
 from .mappings import ACTION_IDS, ACTION_LABELS, GESTURE_IDS, GESTURE_LABELS, Mapping, default_mappings
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT / "config.json"
 RUN_LOG = ROOT / "hands_control-run.log"
+EVIACAM_PROFILE = ROOT / eviacam_backend.PROFILE_NAME
+EVIACAM_LOG = ROOT / eviacam_backend.LOG_NAME
 
 FLOAT_FIELDS = {
     "sensitivity", "acceleration", "speed_ref", "min_cutoff", "beta", "d_cutoff",
     "absolute_margin", "pinch_on", "pinch_off", "pinch_fast_on", "drag_move_px", "scroll_gain", "digital_speed",
+    "velocity_gain", "velocity_deadzone", "eviacam_dwell_s",
     "wheel_repeat_s", "log_interval", "min_detection_confidence", "min_tracking_confidence",
+}
+INT_FIELDS = {
+    "camera_index", "capture_width", "capture_height", "capture_fps", "press_frames", "scroll_frames",
+    "screen_width", "screen_height", "eviacam_x_speed", "eviacam_y_speed", "eviacam_acceleration", "eviacam_smoothness",
 }
 
 
 class HandsControlGUI:
     def __init__(self, root: tk.Tk, config_path: Optional[str] = None) -> None:
         self.root = root
-        self.root.title(f"hands_control {__version__} — 隔空触控板控制台")
-        self.root.geometry("1240x840")
-        self.root.minsize(1040, 700)
+        self.root.title(f"hands_control {__version__} — 手势 + 头部控制台")
+        self.root.minsize(1040, 780)
+        # Fit the window inside the usable desktop (leave room for the taskbar)
+        # and centre it so the bottom status bar is never hidden behind it.
+        sw = max(1040, int(self.root.winfo_screenwidth()))
+        sh = max(800, int(self.root.winfo_screenheight()))
+        w = min(1260, sw - 40)
+        h = min(860, sh - 150)
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 30)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
         try:
             for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont"):
                 tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
@@ -76,7 +96,12 @@ class HandsControlGUI:
         self._scale_widgets: Dict[str, tuple] = {}
         self.proc: Optional[subprocess.Popen] = None
         self._log_file = None
+        self.eviacam_proc: Optional[subprocess.Popen] = None
+        self._eviacam_log = None
+        self._eviacam_manual_stop = False
         self.status_var = tk.StringVar(value="")
+        self.eviacam_status_var = tk.StringVar(value="")
+        self.eviacam_found_var = tk.StringVar(value="")
         self.config_label_var = tk.StringVar(value="")
         self._editor_gesture = tk.StringVar()
         self._editor_action = tk.StringVar()
@@ -84,9 +109,11 @@ class HandsControlGUI:
 
         self._build_style()
         self._build_header()
-        self._build_notebook()
         self._build_bottom()
+        self._build_notebook()
         self._restore_ui_from_settings()
+        self._refresh_eviacam_path_status()
+        self.eviacam_status_var.set("头部控制：未运行。")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         msg = f"就绪。配置文件：{self.config_path}"
         if self.load_warning:
@@ -112,8 +139,8 @@ class HandsControlGUI:
     def _build_header(self) -> None:
         frm = ttk.Frame(self.root, padding=(12, 8, 12, 2))
         frm.pack(fill="x")
-        ttk.Label(frm, text="hands_control 隔空触控板", style="Title.TLabel").pack(side="left")
-        ttk.Label(frm, text=f"v{__version__} · 画面仅在本机处理，不上传云端", style="Hint.TLabel").pack(side="left", padx=(12, 0), pady=(6, 0))
+        ttk.Label(frm, text="hands_control 手势 + 头部控制台", style="Title.TLabel").pack(side="left")
+        ttk.Label(frm, text=f"v{__version__} · 摄像头画面仅在本机处理，不上传云端", style="Hint.TLabel").pack(side="left", padx=(12, 0), pady=(6, 0))
         ttk.Label(frm, textvariable=self.config_label_var, style="Hint.TLabel").pack(side="right", pady=(6, 0))
 
     # ------------------------------------------------------------------ widgets helpers
@@ -200,16 +227,19 @@ class HandsControlGUI:
     # ------------------------------------------------------------------ notebook
     def _build_notebook(self) -> None:
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=(4, 6))
+        self.notebook.pack(side="top", fill="both", expand=True, padx=10, pady=(4, 6))
         self.tab_control = ttk.Frame(self.notebook, padding=8)
         self.tab_map = ttk.Frame(self.notebook, padding=8)
         self.tab_adv = ttk.Frame(self.notebook, padding=8)
+        self.tab_eviacam = ttk.Frame(self.notebook, padding=8)
         self.notebook.add(self.tab_control, text="  控制与灵敏度  ")
         self.notebook.add(self.tab_map, text="  手势 → 鼠标动作  ")
         self.notebook.add(self.tab_adv, text="  摄像头与高级  ")
+        self.notebook.add(self.tab_eviacam, text="  头部控制（eViacam）  ")
         self._build_control_tab()
         self._build_map_tab()
         self._build_advanced_tab()
+        self._build_eviacam_tab()
 
     def _build_control_tab(self) -> None:
         tab = self.tab_control
@@ -224,14 +254,17 @@ class HandsControlGUI:
         mode_frame.grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=5)
         mode_var = tk.StringVar(value=self.settings.mode)
         self._vars["mode"] = mode_var
-        ttk.Radiobutton(mode_frame, text="相对（触控板式）", variable=mode_var, value="relative").pack(side="left")
-        ttk.Radiobutton(mode_frame, text="绝对（指向屏幕位置）", variable=mode_var, value="absolute").pack(side="left", padx=(10, 0))
+        ttk.Radiobutton(mode_frame, text="相对（触控板）", variable=mode_var, value="relative").grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(mode_frame, text="绝对（指向屏幕）", variable=mode_var, value="absolute").grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ttk.Radiobutton(mode_frame, text="偏移速度（握拳张开定原点，手的偏移 = 鼠标速度）", variable=mode_var, value="velocity").grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
         r += 1
         r = self._add_scale(left, r, "灵敏度（指针速度）", "sensitivity", 0.2, 5.0, "{:.2f}", 0.05)
         r = self._add_scale(left, r, "加速度（快移额外增益）", "acceleration", 0.0, 2.0, "{:.2f}", 0.01)
         r = self._add_scale(left, r, "静止平滑（越小越稳）", "min_cutoff", 0.2, 5.0, "{:.2f}", 0.02)
         r = self._add_scale(left, r, "快速跟手（越大延迟越小）", "beta", 0.0, 3.0, "{:.2f}", 0.02)
         r = self._add_scale(left, r, "四向移动速度（px/s 基准）", "digital_speed", 40, 1500, "{:.0f}", 10)
+        r = self._add_scale(left, r, "偏移速度增益（屏/秒，满幅偏移）", "velocity_gain", 0.2, 8.0, "{:.2f}", 0.05)
+        r = self._add_scale(left, r, "偏移死区范围（占画面比例）", "velocity_deadzone", 0.0, 0.40, "{:.3f}", 0.005)
 
         right = ttk.LabelFrame(tab, text="滚轮与点击", padding=6)
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
@@ -261,7 +294,12 @@ class HandsControlGUI:
         row = self._add_check(opts, row, "启动后立即启用控制（不勾选 = 先暂停，按 F8 开始）", "start_enabled", col=0, span=2)
         ttk.Checkbutton(opts, text="显示实时预览窗（骨架+状态）", variable=self._bool_var("preview")).grid(row=row, column=0, sticky="w", padx=6, pady=4)
         ttk.Checkbutton(opts, text="仅试运行（不控制真实鼠标）", variable=self._bool_var("dry_run")).grid(row=row, column=1, sticky="w", padx=6, pady=4)
-        ttk.Label(tab, text="调参提示：点击滑块后可用方向键微调（↑/→ 增加，↓/← 减少；按住 Shift 步长 ×5），右侧数字框可直接输入数值或点上下箭头；回车/移出焦点生效。全局热键 F8 暂停/恢复，F9 退出；预览窗内 Esc/Q 也可退出。所有参数改动需点“保存配置”或启动时自动保存。", style="Hint.TLabel", wraplength=1120, justify="left").grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(
+            tab,
+            text="调参提示：点击滑块后可用方向键微调（↑/→ 增加，↓/← 减少；按住 Shift 步长 ×5），右侧数字框可直接输入数值或点上下箭头；回车/移出焦点生效。所有参数改动需点“保存配置”或启动时自动保存。\n"
+                 "偏移速度模式：先把“张开手掌→跟随手掌移动”保持启用；握拳再张开，张开瞬间的手掌位置记为原点（预览窗显示十字与死区框）；之后手的偏移方向决定移动方向、偏移大小决定速度，偏移在死区内不动；手离开画面/暂停会停止并删除原点，需再次握拳→张开重设。",
+            style="Hint.TLabel", wraplength=1150, justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _bool_var(self, field: str) -> tk.BooleanVar:
         var = tk.BooleanVar(value=bool(getattr(self.settings, field)))
@@ -378,6 +416,112 @@ class HandsControlGUI:
             except ValueError:
                 self._vars["model_path"].set(p)
 
+    # ------------------------------------------------------------------ eViacam (head control) tab
+    def _build_eviacam_tab(self) -> None:
+        tab = self.tab_eviacam
+        ttk.Label(
+            tab,
+            text="Enable Viacam（eViacam）用头部移动控制鼠标，并支持停留点击。它是独立的 GPLv3 程序：本控制台负责定位 eViacam.exe、写入独立配置文件（-c，不改注册表）并以“启动即启用跟踪”运行它；"
+                 "已集成作者构建的 Windows x64 r2 版（原生分辨率追踪）。\n摄像头同一时间只能被一个程序占用：启动头部控制会自动停止手势控制，启动手势控制也会自动停止头部控制。",
+            style="Hint.TLabel", wraplength=1180, justify="left",
+        ).pack(fill="x", pady=(0, 6))
+
+        exe_frame = ttk.LabelFrame(tab, text="eViacam 程序位置", padding=6)
+        exe_frame.pack(fill="x", pady=4)
+        ttk.Label(exe_frame, text="eViacam.exe").grid(row=0, column=0, sticky="w", padx=(8, 4), pady=4)
+        path_var = tk.StringVar(value=self.settings.eviacam_path)
+        self._vars["eviacam_path"] = path_var
+        path_entry = ttk.Entry(exe_frame, textvariable=path_var, width=78)
+        path_entry.grid(row=0, column=1, sticky="we", padx=4, pady=4)
+        path_entry.bind("<FocusOut>", lambda _e: self._refresh_eviacam_path_status())
+        path_entry.bind("<Return>", lambda _e: self._refresh_eviacam_path_status())
+        ttk.Button(exe_frame, text="浏览…", command=self._browse_eviacam).grid(row=0, column=2, padx=(2, 4), pady=4)
+        ttk.Button(exe_frame, text="自动检测", command=self._auto_detect_eviacam).grid(row=0, column=3, padx=(2, 8), pady=4)
+        exe_frame.columnconfigure(1, weight=1)
+        ttk.Label(exe_frame, textvariable=self.eviacam_found_var, style="Hint.TLabel", wraplength=1150, justify="left").grid(row=1, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+
+        mid = ttk.Frame(tab)
+        mid.pack(fill="both", expand=True, pady=4)
+        mid.columnconfigure(0, weight=1, uniform="ev")
+        mid.columnconfigure(1, weight=1, uniform="ev")
+
+        motion = ttk.LabelFrame(mid, text="头部运动与停留点击（启动时写入 eViacam 独立配置）", padding=6)
+        motion.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=4)
+        r = 0
+        r = self._add_scale(motion, r, "X 轴速度（头部左右移动）", "eviacam_x_speed", 0, 30, "{:.0f}", 1)
+        r = self._add_scale(motion, r, "Y 轴速度（头部上下移动）", "eviacam_y_speed", 0, 30, "{:.0f}", 1)
+        r = self._add_scale(motion, r, "加速度等级（越快增益越高）", "eviacam_acceleration", 0, 5, "{:.0f}", 1)
+        r = self._add_scale(motion, r, "平滑度（越大指针越稳）", "eviacam_smoothness", 0, 8, "{:.0f}", 1)
+        r = self._add_scale(motion, r, "停留点击时间（秒）", "eviacam_dwell_s", 0.2, 5.0, "{:.1f}", 0.1)
+        ttk.Label(
+            motion,
+            text="提示：头部左右/上下移动决定指针速度；把指针停在目标上约“停留点击时间”即自动左键点击。点击栏类型、热键、跟踪框等高级项可在 eViacam 窗口的“配置”菜单中调整；"
+                 "下次从本控制台启动时会以这里的速度/加速度/平滑度/停留时间覆盖。",
+            style="Hint.TLabel", wraplength=520, justify="left",
+        ).grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 4))
+
+        camera = ttk.LabelFrame(mid, text="eViacam 摄像头协商（EVIACAM_CAMERA_*）", padding=6)
+        camera.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
+        r = 0
+        ttk.Label(camera, text="摄像头模式").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=5)
+        cam_mode_var = tk.StringVar(value=self.settings.eviacam_camera_mode)
+        self._vars["eviacam_camera_mode"] = cam_mode_var
+        ttk.Combobox(camera, textvariable=cam_mode_var, values=eviacam_backend.CAMERA_MODES, width=18).grid(row=r, column=1, sticky="w", padx=4, pady=5)
+        r += 1
+        ttk.Label(camera, text="采集后端").grid(row=r, column=0, sticky="w", padx=(8, 4), pady=5)
+        backend_var = tk.StringVar(value=self.settings.eviacam_camera_backend)
+        self._vars["eviacam_camera_backend"] = backend_var
+        ttk.Combobox(camera, textvariable=backend_var, state="readonly", values=["auto", "dshow", "msmf"], width=18).grid(row=r, column=1, sticky="w", padx=4, pady=5)
+        r += 1
+        r = self._add_check(camera, r, "自适应追踪分辨率（处理过载时逐级降低追踪分辨率）", "eviacam_adaptive", col=0, span=3)
+        ttk.Label(
+            camera,
+            text="默认 640x480@30 可跳过约 1–2 分钟的多模式自动协商，快速以 30fps 启动；选 auto 则由 eViacam 依次尝试 1920x1080@60 → 1280x720@60 → 640x480@30 等模式。"
+                 "采集模式只影响追踪分辨率与流畅度，不改变界面小预览尺寸。",
+            style="Hint.TLabel", wraplength=520, justify="left",
+        ).grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(8, 4))
+
+        action = ttk.LabelFrame(tab, text="运行控制", padding=6)
+        action.pack(fill="x", pady=(4, 0))
+        btns = ttk.Frame(action)
+        btns.pack(fill="x")
+        self._eviacam_start_btn = ttk.Button(btns, text="启动头部控制（eViacam）", command=self._launch_eviacam, style="Start.TButton")
+        self._eviacam_start_btn.pack(side="left")
+        self._eviacam_stop_btn = ttk.Button(btns, text="停止头部控制", command=self._stop_eviacam, state="disabled")
+        self._eviacam_stop_btn.pack(side="left", padx=(8, 0))
+        ttk.Label(btns, text="启动后任务栏会出现 Enable Viacam 窗口并自动开始跟踪；停止会直接结束该进程并释放摄像头。", style="Hint.TLabel").pack(side="left", padx=(12, 0))
+        ttk.Label(action, textvariable=self.eviacam_status_var, style="Status.TLabel", wraplength=1150, justify="left").pack(fill="x", pady=(6, 0))
+
+    def _refresh_eviacam_path_status(self) -> None:
+        if "eviacam_path" not in self._vars:
+            return
+        configured = str(self._vars["eviacam_path"].get() or "").strip()
+        exe = eviacam_backend.find_eviacam_exe(ROOT, configured)
+        if exe is not None:
+            source = "已配置" if configured else "自动检测"
+            self.eviacam_found_var.set(f"{source}：{exe}")
+        else:
+            self.eviacam_found_var.set(
+                "未找到 eViacam.exe：点“浏览…”选择，或从 " + eviacam_backend.DOWNLOAD_URL
+                + " 下载 r2 免安装包，解压到本目录的 dist\\eViacam\\（或 eviacam\\）。"
+            )
+
+    def _browse_eviacam(self) -> None:
+        p = filedialog.askopenfilename(title="选择 eViacam.exe", filetypes=[("eViacam 主程序", "eViacam.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            try:
+                val = str(Path(p).resolve().relative_to(ROOT))
+            except ValueError:
+                val = str(Path(p).resolve())
+            self._vars["eviacam_path"].set(val)
+            self._refresh_eviacam_path_status()
+
+    def _auto_detect_eviacam(self) -> None:
+        self._vars["eviacam_path"].set("")
+        self._refresh_eviacam_path_status()
+        exe = eviacam_backend.find_eviacam_exe(ROOT, "")
+        self.status_var.set(f"已重新自动检测 eViacam：{exe}" if exe is not None else "自动检测未找到 eViacam.exe，请手动选择路径。")
+
     # ------------------------------------------------------------------ mappings UI
     def _gesture_label(self, gid: str) -> str:
         return GESTURE_LABELS.get(gid, gid)
@@ -486,6 +630,7 @@ class HandsControlGUI:
         for upd in self._display_updaters:
             upd()
         self._refresh_tree()
+        self._refresh_eviacam_path_status()
         self.config_label_var.set(f"配置文件：{self.config_path.name}")
 
     def _collect_settings(self) -> Settings:
@@ -500,11 +645,13 @@ class HandsControlGUI:
                 continue
             if field in FLOAT_FIELDS:
                 value = round(float(value), 4)
-            elif field in ("camera_index", "capture_width", "capture_height", "capture_fps", "press_frames", "scroll_frames", "screen_width", "screen_height"):
+            elif field in INT_FIELDS:
                 value = int(value)
             if field in self._scale_meta:
                 frm, to, _step, decimals = self._scale_meta[field]
                 value = round(max(frm, min(to, float(value))), decimals)
+                if field in INT_FIELDS:
+                    value = int(value)
             data[field] = value
         # GUI exposes one pinch pair; keep the legacy middle-finger fields in sync.
         data["right_pinch_on"] = data.get("pinch_on", self.settings.pinch_on)
@@ -581,6 +728,8 @@ class HandsControlGUI:
         if self._running():
             messagebox.showinfo("正在运行", "已有运行中的控制进程，请先点“停止(F9)”或等待其结束。")
             return
+        if self._eviacam_running():
+            self._stop_eviacam()
         cfg_path = self._save_config(quiet=True)
         if cfg_path is None:
             return
@@ -650,6 +799,98 @@ class HandsControlGUI:
                 pass
             self.status_var.set(f"控制进程已结束（返回码 {rc}）：{detail or '详见日志'}。日志：{RUN_LOG}")
 
+    # ------------------------------------------------------------------ eViacam child process
+    def _eviacam_running(self) -> bool:
+        return self.eviacam_proc is not None and self.eviacam_proc.poll() is None
+
+    def _set_eviacam_running_ui(self, running: bool) -> None:
+        try:
+            self._eviacam_start_btn.configure(state="disabled" if running else "normal")
+            self._eviacam_stop_btn.configure(state="normal" if running else "disabled")
+        except Exception:
+            pass
+
+    def _close_eviacam_log(self) -> None:
+        if self._eviacam_log is not None:
+            try:
+                self._eviacam_log.close()
+            except Exception:
+                pass
+            self._eviacam_log = None
+
+    def _launch_eviacam(self) -> None:
+        if self._eviacam_running():
+            messagebox.showinfo("正在运行", "头部控制（eViacam）已在运行。")
+            return
+        cfg_path = self._save_config(quiet=True)
+        if cfg_path is None:
+            return
+        configured = str(self._vars["eviacam_path"].get() or "").strip()
+        exe = eviacam_backend.find_eviacam_exe(ROOT, configured)
+        if exe is None:
+            self._refresh_eviacam_path_status()
+            messagebox.showwarning(
+                "未找到 eViacam",
+                "没有找到 eViacam.exe。\n\n请点“浏览…”选择 eViacam.exe，或从以下地址下载 r2 免安装包并解压到本目录的 dist\\eViacam\\：\n" + eviacam_backend.DOWNLOAD_URL,
+            )
+            self.status_var.set("未找到 eViacam.exe，无法启动头部控制。")
+            return
+        if self._running():
+            self._stop()
+        try:
+            self._eviacam_log = open(EVIACAM_LOG, "w", encoding="utf-8")
+            self.eviacam_proc = eviacam_backend.launch(exe, self.settings, EVIACAM_PROFILE, log_file=self._eviacam_log)
+        except Exception as e:
+            self._close_eviacam_log()
+            messagebox.showerror("启动失败", f"无法启动 eViacam：\n{e}")
+            return
+        self._eviacam_manual_stop = False
+        self._set_eviacam_running_ui(True)
+        self.eviacam_status_var.set(f"头部控制运行中：PID={self.eviacam_proc.pid}，程序：{exe}。摄像头协商与跟踪日志：{EVIACAM_LOG.name}")
+        self.status_var.set(f"已启动头部控制（eViacam，PID={self.eviacam_proc.pid}）。任务栏出现 Enable Viacam 窗口后即可用头部控制鼠标。")
+        self.root.after(500, self._poll_eviacam)
+
+    def _poll_eviacam(self) -> None:
+        p = self.eviacam_proc
+        if p is None:
+            return
+        rc = p.poll()
+        if rc is None:
+            self.root.after(500, self._poll_eviacam)
+            return
+        self.eviacam_proc = None
+        manual = self._eviacam_manual_stop
+        self._eviacam_manual_stop = False
+        self._close_eviacam_log()
+        self._set_eviacam_running_ui(False)
+        if manual:
+            self.eviacam_status_var.set("头部控制已停止（eViacam 进程已结束，摄像头已释放）。")
+            self.status_var.set("头部控制已停止。")
+        elif rc == 0:
+            self.eviacam_status_var.set("头部控制进程已结束（返回码 0）。")
+        else:
+            detail = ""
+            try:
+                lines = [ln.strip() for ln in EVIACAM_LOG.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                if lines:
+                    detail = lines[-1][:240]
+            except Exception:
+                pass
+            self.eviacam_status_var.set(f"头部控制进程已结束（返回码 {rc}）：{detail or '详见 ' + EVIACAM_LOG.name}")
+            self.status_var.set(f"头部控制进程已结束（返回码 {rc}）。")
+
+    def _stop_eviacam(self) -> None:
+        p = self.eviacam_proc
+        if p is None or p.poll() is not None:
+            self.eviacam_status_var.set("头部控制：未运行。")
+            self.status_var.set("当前没有运行中的头部控制。")
+            return
+        self.eviacam_status_var.set(f"正在停止头部控制（PID={p.pid}）…")
+        self.root.update_idletasks()
+        self._eviacam_manual_stop = True
+        eviacam_backend.stop_process(p)
+        self._poll_eviacam()
+
     def _pause_resume(self) -> None:
         if not self._running():
             self.status_var.set("当前没有运行中的控制进程。")
@@ -702,12 +943,16 @@ class HandsControlGUI:
                 self._log_file.close()
             except Exception:
                 pass
+        if self.eviacam_proc is not None:
+            self._eviacam_manual_stop = True
+            eviacam_backend.stop_process(self.eviacam_proc)
+            self._close_eviacam_log()
         self.root.destroy()
 
     # ------------------------------------------------------------------ bottom bar
     def _build_bottom(self) -> None:
         bottom = ttk.Frame(self.root, padding=(12, 4, 12, 10))
-        bottom.pack(fill="x")
+        bottom.pack(side="bottom", fill="x")
         row1 = ttk.Frame(bottom)
         row1.pack(fill="x")
         ttk.Button(row1, text="保存配置", command=self._save_action).pack(side="left")

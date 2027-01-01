@@ -32,10 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--model", help="path to hand_landmarker.task")
     g.add_argument("--image", help="run one still image through the model and exit (no camera/mouse)")
     g = p.add_argument_group("control")
-    g.add_argument("--mode", choices=["relative", "absolute"], help="relative = touchpad-like, absolute = point to screen")
+    g.add_argument("--mode", choices=["relative", "absolute", "velocity"], help="relative = touchpad-like, absolute = point to screen, velocity = hand offset from origin controls pointer speed")
     g.add_argument("--sensitivity", type=float, help="pointer gain for relative mode")
     g.add_argument("--acceleration", type=float, help="extra gain at high speed (0 disables)")
     g.add_argument("--digital-speed", type=float, help="base speed in px/s for move_up/down/left/right actions")
+    g.add_argument("--velocity-gain", type=float, help="velocity mode: screen-widths/s at one full frame of offset")
+    g.add_argument("--velocity-deadzone", type=float, help="velocity mode: dead-zone fraction of the frame around the origin")
     g.add_argument("--no-mirror", action="store_true", default=None, help="do not mirror raw webcam X displacement")
     g.add_argument("--no-freeze-fist", action="store_true", default=None, help="do not freeze the pointer on a closed fist")
     g = p.add_argument_group("runtime")
@@ -63,6 +65,8 @@ def main(argv: Optional[list] = None) -> int:
         "sensitivity": args.sensitivity,
         "acceleration": args.acceleration,
         "digital_speed": args.digital_speed,
+        "velocity_gain": args.velocity_gain,
+        "velocity_deadzone": args.velocity_deadzone,
         "duration": args.duration,
         "log_interval": args.log_interval,
         "verbose": args.verbose,

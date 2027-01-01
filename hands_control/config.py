@@ -26,7 +26,7 @@ class Settings:
     min_tracking_confidence: float = 0.5
 
     # ---- pointer control --------------------------------------------------
-    mode: str = "relative"            # relative (touchpad-like) | absolute
+    mode: str = "relative"            # relative (touchpad-like) | absolute | velocity (offset = pointer speed)
     mirror: bool = True               # raw webcam image is mirrored relative to the user
     sensitivity: float = 1.6          # cursor travel per unit of hand travel
     acceleration: float = 0.4         # extra gain at high speed (0 = off)
@@ -36,6 +36,8 @@ class Settings:
     d_cutoff: float = 1.0             # 1-Euro derivative cutoff
     absolute_margin: float = 0.12     # absolute mode: usable band inside the frame
     freeze_fist: bool = True          # closed fist lifts the virtual finger off the touchpad
+    velocity_gain: float = 2.0        # velocity mode: screen-widths/s at one full frame-width of offset
+    velocity_deadzone: float = 0.06   # velocity mode: per-axis fraction of the frame ignored around the origin
 
     # ---- gesture thresholds ----------------------------------------------
     pinch_on: float = 0.30            # thumb-index ratio below this = pinch candidate
@@ -69,6 +71,17 @@ class Settings:
     log_interval: float = 2.0         # seconds between status lines; 0 = quiet
     verbose: bool = False
 
+    # ---- head control backend: Enable Viacam (eViacam) --------------------
+    eviacam_path: str = ""             # empty = auto-detect (eviacam/eViacam.exe, dist/, installed locations)
+    eviacam_x_speed: int = 10          # eViacam X axis speed (0..30)
+    eviacam_y_speed: int = 10          # eViacam Y axis speed (0..30)
+    eviacam_acceleration: int = 2      # eViacam acceleration level (0..5)
+    eviacam_smoothness: int = 2        # eViacam smoothness level (0..8)
+    eviacam_dwell_s: float = 1.0       # eViacam dwell-click time in seconds (0.2..5.0)
+    eviacam_camera_mode: str = "640x480@30"  # EVIACAM_CAMERA_MODE; "" / "auto" = let eViacam negotiate
+    eviacam_camera_backend: str = "auto"  # auto, dshow, msmf -> EVIACAM_CAMERA_BACKEND
+    eviacam_adaptive: bool = True      # EVIACAM_CAMERA_ADAPTIVE: adaptive tracking resolution
+
     # ------------------------------------------------------------------
     def __post_init__(self) -> None:
         self.gesture_map = normalize_mappings(self.gesture_map)
@@ -81,8 +94,8 @@ class Settings:
         if self.fourcc not in ("MJPG", "YUY2", "AUTO"):
             raise ValueError("fourcc must be MJPG, YUY2 or auto")
         self.mode = str(self.mode).lower()
-        if self.mode not in ("relative", "absolute"):
-            raise ValueError("mode must be relative or absolute")
+        if self.mode not in ("relative", "absolute", "velocity"):
+            raise ValueError("mode must be relative, absolute or velocity")
         self.capture_width = int(max(160, min(3840, self.capture_width)))
         self.capture_height = int(max(120, min(2160, self.capture_height)))
         self.capture_fps = int(max(5, min(240, self.capture_fps)))
@@ -106,9 +119,22 @@ class Settings:
         self.scroll_gain = float(max(0.0, self.scroll_gain))
         self.wheel_repeat_s = float(max(0.02, min(2.0, self.wheel_repeat_s)))
         self.digital_speed = float(max(10.0, min(5000.0, self.digital_speed)))
+        self.velocity_gain = float(max(0.05, min(20.0, self.velocity_gain)))
+        self.velocity_deadzone = float(max(0.0, min(0.45, self.velocity_deadzone)))
         self.gesture_map = normalize_mappings(self.gesture_map)
         self.log_interval = float(max(0.0, self.log_interval))
         self.duration = float(max(0.0, self.duration))
+        # eViacam profile (written into its own INI when launched from the GUI)
+        self.eviacam_path = str(self.eviacam_path or "").strip()
+        self.eviacam_x_speed = int(max(0, min(30, self.eviacam_x_speed)))
+        self.eviacam_y_speed = int(max(0, min(30, self.eviacam_y_speed)))
+        self.eviacam_acceleration = int(max(0, min(5, self.eviacam_acceleration)))
+        self.eviacam_smoothness = int(max(0, min(8, self.eviacam_smoothness)))
+        self.eviacam_dwell_s = float(max(0.2, min(5.0, self.eviacam_dwell_s)))
+        self.eviacam_camera_mode = str(self.eviacam_camera_mode or "").strip()
+        self.eviacam_camera_backend = str(self.eviacam_camera_backend or "auto").strip().lower()
+        if self.eviacam_camera_backend not in ("dshow", "msmf", "auto"):
+            raise ValueError("eviacam_camera_backend must be auto, dshow or msmf")
         return self
 
     def to_dict(self) -> Dict[str, Any]:

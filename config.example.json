@@ -34,6 +34,8 @@
   "scroll_natural": true,
   "wheel_repeat_s": 0.12,
   "digital_speed": 400.0,
+  "velocity_gain": 2.0,
+  "velocity_deadzone": 0.06,
   "gesture_map": [
     {
       "gesture": "pinch_index",
@@ -65,5 +67,14 @@
   "dry_run": false,
   "duration": 0.0,
   "log_interval": 2.0,
-  "verbose": false
+  "verbose": false,
+  "eviacam_path": "",
+  "eviacam_x_speed": 10,
+  "eviacam_y_speed": 10,
+  "eviacam_acceleration": 2,
+  "eviacam_smoothness": 2,
+  "eviacam_dwell_s": 1.0,
+  "eviacam_camera_mode": "640x480@30",
+  "eviacam_camera_backend": "auto",
+  "eviacam_adaptive": true
 }
