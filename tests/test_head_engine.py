@@ -2,8 +2,9 @@ import unittest
 
 from hands_control.config import Settings
 from hands_control.face_tracker import FaceObservation
-from hands_control.head_engine import BlinkDetector, HandPauseController, HeadControlEngine, pose_from_hand
+from hands_control.head_engine import BlinkDetector, HandPauseController, HeadControlEngine, hand_occludes_eyes, pose_from_hand
 from hands_control.landmarks import HandObservation
+from hands_control.pose_tracker import PoseObservation
 from tests.synth import ASPECT, fist, make_hand, pinch_left, shift, v_sign
 
 
@@ -93,16 +94,9 @@ class BlinkDetectorTests(unittest.TestCase):
 
 
 class HandPauseControllerTests(unittest.TestCase):
-    def test_fist_alone_does_not_pause_and_open_fist_open_cycle(self):
+    def test_fist_pauses_and_open_palm_resumes(self):
         c = HandPauseController(frames=2)
         self.assertIsNone(c.update("fist"))
-        self.assertIsNone(c.update("fist"))
-        self.assertFalse(c.paused)
-        self.assertIsNone(c.update("open"))
-        self.assertIsNone(c.update("open"))
-        self.assertEqual(c.last_pose, "open")
-        self.assertIsNone(c.update("fist"))
-        self.assertFalse(c.paused)
         self.assertEqual(c.update("fist"), "pause")
         self.assertTrue(c.paused)
         self.assertIsNone(c.update("fist"))
@@ -110,6 +104,9 @@ class HandPauseControllerTests(unittest.TestCase):
         self.assertIsNone(c.update("open"))
         self.assertEqual(c.update("open"), "resume")
         self.assertFalse(c.paused)
+        self.assertIsNone(c.update("open"))
+        self.assertIsNone(c.update("fist"))
+        self.assertEqual(c.update("fist"), "pause")
 
     def test_transition_through_other_pose_still_pauses(self):
         c = HandPauseController(frames=2)
@@ -152,9 +149,9 @@ class HeadEngineTests(unittest.TestCase):
         eng = HeadControlEngine(cfg)
         return cfg, eng, {"t": 0.0}
 
-    def step(self, eng, st, face_obs=None, hand_pose=None, dt=1.0 / 30.0):
+    def step(self, eng, st, face_obs=None, hand_pose=None, dt=1.0 / 30.0, pose=None, eye_occluded=False):
         st["t"] += dt
-        return eng.update(st["t"], face_obs, hand_pose)
+        return eng.update(st["t"], face_obs, hand_pose, pose=pose, eye_occluded=eye_occluded)
 
     def test_head_movement_maps_to_relative_pointer_motion(self):
         cfg, eng, st = self.make()
@@ -324,6 +321,128 @@ class HeadEngineTests(unittest.TestCase):
         self.assertEqual(pose_from_hand(HandObservation(points=list(v_sign()), aspect=ASPECT)), "other")
         self.assertEqual(pose_from_hand(HandObservation(points=list(pinch_left()), aspect=ASPECT)), "other")
 
+    def test_hand_occludes_eyes_geometry(self):
+        face_obs = FaceObservation(
+            0.5, 0.5, 0.9, 0.9,
+            left_eye_box=(0.60, 0.25, 0.70, 0.33),
+            right_eye_box=(0.30, 0.25, 0.40, 0.33),
+        )
+        # shift the synthetic hand so the thumb tip lands inside the left eye box
+        on_eye = HandObservation(points=list(shift(make_hand(), 0.24, -0.40)), aspect=ASPECT)
+        away = HandObservation(points=list(shift(make_hand(), 0.0, 0.30)), aspect=ASPECT)
+        self.assertTrue(hand_occludes_eyes(face_obs, on_eye))
+        self.assertFalse(hand_occludes_eyes(face_obs, away))
+        self.assertFalse(hand_occludes_eyes(face_obs, None))
+        self.assertFalse(hand_occludes_eyes(FaceObservation(0.5, 0.5, 0.9, 0.9), on_eye))
+        self.assertFalse(hand_occludes_eyes(None, on_eye))
+
+    def test_hand_covering_eye_suppresses_blink_and_pointer(self):
+        cfg, eng, st = self.make()
+        self.step(eng, st, face())
+        acts = []
+        for i in range(8):
+            acts += self.step(eng, st, face(0.5 - 0.01 * i, 0.5, 0.95, 0.95), eye_occluded=True)
+        self.assertEqual(acts, [])  # no click and no pointer move while hand covers an eye
+        self.assertIn("eye occluded", eng.state)
+        # hand removed; blendshape stays high for a bit then opens: still no click during cooldown
+        for _ in range(3):
+            self.assertEqual(self.step(eng, st, face(0.42, 0.5, 0.95, 0.95), eye_occluded=False), [])
+        self.assertEqual(self.step(eng, st, face(0.42, 0.5, 0.05, 0.05), eye_occluded=False), [])
+        for _ in range(4):
+            self.assertEqual(self.step(eng, st, face(0.42, 0.5, 0.05, 0.05), eye_occluded=False), [])
+        self.assertIsNone(eng.last_blink_event)
+        self.assertFalse(eng.blink.any_closed)
+        # a proper blink after the cooldown still clicks
+        for _ in range(7):
+            self.assertEqual(self.step(eng, st, face(0.42, 0.5, 0.95, 0.95)), [])
+        acts = self.step(eng, st, face(0.42, 0.5, 0.05, 0.05))
+        self.assertEqual(kinds(acts), ["left_down", "left_up"])
+        self.assertEqual(eng.last_blink_event, "both")
+
+    def test_parallel_shoulder_and_nose_motion_is_translation_only(self):
+        outs = []
+        for rot_gain in (4.0, 0.0):
+            cfg, eng, st = self.make(head_rotation_gain_x=rot_gain, head_rotation_gain_y=rot_gain, head_use_shoulders=True)
+            f0 = face(0.5, 0.5); f0.eye_mid_x, f0.eye_mid_y, f0.eye_dist = 0.5, 0.45, 0.08
+            p0 = PoseObservation(shoulder_x=0.5, shoulder_y=0.9, shoulder_width=0.2)
+            self.assertEqual(self.step(eng, st, f0, None, pose=p0), [])
+            # nose and shoulders move by the same amount -> pure translation
+            f1 = face(0.51, 0.5); f1.eye_mid_x, f1.eye_mid_y, f1.eye_dist = 0.51, 0.45, 0.08
+            p1 = PoseObservation(shoulder_x=0.51, shoulder_y=0.9, shoulder_width=0.2)
+            moves = [a for a in self.step(eng, st, f1, None, pose=p1) if a.kind == "move"]
+            self.assertEqual(len(moves), 1)
+            self.assertEqual(eng.motion_source, "shoulders")
+            outs.append(moves[0].dx)
+        self.assertLess(outs[0], 0)  # raw right = user left when mirrored
+        self.assertAlmostEqual(outs[0], outs[1], delta=0.01)  # rotation gain must not amplify pure translation
+
+    def test_head_turn_with_fixed_shoulders_uses_rotation_gain(self):
+        cfg, eng, st = self.make(head_rotation_gain_x=3.0, head_rotation_gain_y=3.0, head_use_shoulders=True)
+        p = PoseObservation(shoulder_x=0.5, shoulder_y=0.9, shoulder_width=0.2)
+        self.step(eng, st, face(0.5, 0.5), None, pose=p)
+        moves = [a for a in self.step(eng, st, face(0.52, 0.5), None, pose=p) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
+        self.assertLess(moves[0].dx, -20)  # shoulders fixed, nose turns right -> pointer left, amplified by rotation gain
+        cfg0, eng0, st0 = self.make(head_rotation_gain_x=0.0, head_rotation_gain_y=0.0, head_use_shoulders=True)
+        self.step(eng0, st0, face(0.5, 0.5), None, pose=p)
+        self.assertEqual([a for a in self.step(eng0, st0, face(0.52, 0.5), None, pose=p) if a.kind == "move"], [])
+        # vertical tilt: nose moves down relative to fixed shoulders -> pointer down (positive dy)
+        self.step(eng, st, face(0.52, 0.5), None, pose=p)
+        moves = [a for a in self.step(eng, st, face(0.52, 0.52), None, pose=p) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
+        self.assertGreater(moves[0].dy, 0)
+
+    def test_negative_rotation_gain_reverses_direction(self):
+        outs = []
+        for gain in (3.0, -3.0):
+            cfg, eng, st = self.make(head_rotation_gain_x=gain, head_rotation_gain_y=gain, head_use_shoulders=True)
+            p = PoseObservation(shoulder_x=0.5, shoulder_y=0.9, shoulder_width=0.2)
+            self.step(eng, st, face(0.5, 0.5), None, pose=p)
+            moves = [a for a in self.step(eng, st, face(0.52, 0.5), None, pose=p) if a.kind == "move"]
+            self.assertEqual(len(moves), 1)
+            outs.append(moves[0].dx)
+        self.assertLess(outs[0], -20)
+        self.assertGreater(outs[1], 20)
+
+    def test_without_pose_eye_midpoint_rotation_proxy_boosts_in_place_turn(self):
+        outs = []
+        for gain in (2.0, 0.0):
+            cfg, eng, st = self.make(head_rotation_gain_x=gain, head_rotation_gain_y=gain, head_use_shoulders=True)
+            f0 = face(0.5, 0.5); f0.eye_mid_x, f0.eye_mid_y, f0.eye_dist = 0.5, 0.45, 0.08
+            self.step(eng, st, f0, None, pose=None)
+            # nose shifts right while eye midpoint stays -> in-place turn proxy
+            f1 = face(0.52, 0.5); f1.eye_mid_x, f1.eye_mid_y, f1.eye_dist = 0.5, 0.45, 0.08
+            moves = [a for a in self.step(eng, st, f1, None, pose=None) if a.kind == "move"]
+            self.assertEqual(len(moves), 1)
+            self.assertEqual(eng.motion_source, "face")
+            outs.append(moves[0].dx)
+        self.assertLess(outs[0], -20)
+        # with rotation gain 2.0 the effective motion is 3x the nose-only motion
+        self.assertAlmostEqual(outs[0] / outs[1], 3.0, delta=0.02)
+
+    def test_pose_loss_reseeds_without_jump(self):
+        cfg, eng, st = self.make(head_rotation_gain_x=2.0, head_rotation_gain_y=2.0, head_use_shoulders=True)
+        p = PoseObservation(shoulder_x=0.5, shoulder_y=0.9, shoulder_width=0.2)
+        f0 = face(0.5, 0.5); f0.eye_mid_x, f0.eye_mid_y, f0.eye_dist = 0.5, 0.45, 0.08
+        self.step(eng, st, f0, None, pose=p)
+        self.assertEqual(eng.motion_source, "shoulders")
+        # pose disappears on a frame where the face moved: reference switch re-seeds, no jump
+        f1 = face(0.52, 0.5); f1.eye_mid_x, f1.eye_mid_y, f1.eye_dist = 0.52, 0.45, 0.08
+        self.assertEqual([a for a in self.step(eng, st, f1, None, pose=None) if a.kind == "move"], [])
+        self.assertEqual(eng.motion_source, "face")
+        f2 = face(0.53, 0.5); f2.eye_mid_x, f2.eye_mid_y, f2.eye_dist = 0.53, 0.45, 0.08
+        moves = [a for a in self.step(eng, st, f2, None, pose=None) if a.kind == "move"]
+        self.assertEqual(len(moves), 1)
+        self.assertLess(moves[0].dx, 0)
+        # pose returns: re-seeds again, no jump, then tracks shoulders again
+        self.assertEqual([a for a in self.step(eng, st, f2, None, pose=p) if a.kind == "move"], [])
+        self.assertEqual(eng.motion_source, "shoulders")
+
+    def test_personal_eye_model_uses_its_own_threshold(self):
+        cfg = Settings(blink_threshold=0.60, eye_model_threshold=0.50).validate()
+        self.assertEqual(HeadControlEngine(cfg, using_personal_model=True).blink.threshold, 0.50)
+        self.assertEqual(HeadControlEngine(cfg, using_personal_model=False).blink.threshold, 0.60)
+
 
 class HeadConfigTests(unittest.TestCase):
     def test_defaults_and_clamps(self):
@@ -334,7 +453,7 @@ class HeadConfigTests(unittest.TestCase):
         self.assertEqual((s.blink_both_action, s.blink_left_action, s.blink_right_action), ("left_click", "left_click", "right_click"))
         self.assertTrue(s.blink_enabled and s.head_hand_pause)
         self.assertFalse(s.preview_always_on_top)
-        s = Settings(head_gain_x=99, head_gain_y=0.001, head_deadzone=9, blink_min_ms=1, blink_max_ms=10, blink_threshold=5, head_hand_frames=0, head_hand_interval=99).validate()
+        s = Settings(head_gain_x=99, head_gain_y=0.001, head_deadzone=9, blink_min_ms=1, blink_max_ms=10, blink_threshold=5, head_hand_frames=0, head_hand_interval=99, head_rotation_gain_x=99, head_rotation_gain_y=-99, head_pose_interval=0, eye_model_threshold=5).validate()
         self.assertEqual(s.head_gain_x, 20.0)
         self.assertEqual(s.head_gain_y, 0.1)
         self.assertEqual(s.head_deadzone, 0.05)
@@ -343,6 +462,10 @@ class HeadConfigTests(unittest.TestCase):
         self.assertEqual(s.blink_threshold, 0.98)
         self.assertEqual(s.head_hand_frames, 1)
         self.assertEqual(s.head_hand_interval, 10)
+        self.assertEqual(s.head_rotation_gain_x, 8.0)
+        self.assertEqual(s.head_rotation_gain_y, -8.0)
+        self.assertEqual(s.head_pose_interval, 1)
+        self.assertEqual(s.eye_model_threshold, 0.9)
         with self.assertRaises(ValueError):
             Settings(blink_left_action="explode").validate()
 
@@ -352,6 +475,9 @@ class HeadConfigTests(unittest.TestCase):
         a = build_parser().parse_args(["--head", "--face-model", "models/face_landmarker.task"])
         self.assertTrue(a.head)
         self.assertEqual(a.face_model, "models/face_landmarker.task")
+        a = build_parser().parse_args(["--head", "--pose-model", "models/pose_landmarker_lite.task", "--calibrate-eyes"])
+        self.assertEqual(a.pose_model, "models/pose_landmarker_lite.task")
+        self.assertTrue(a.calibrate_eyes)
 
 
 if __name__ == "__main__":

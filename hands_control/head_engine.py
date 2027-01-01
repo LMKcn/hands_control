@@ -14,13 +14,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import math
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .config import Settings
 from .face_tracker import FaceObservation
 from .filters import OneEuroFilter
 from .gestures import Action
 from .landmarks import HandObservation, extract_features
+from .pose_tracker import PoseObservation
 
 
 BLINK_ACTIONS: "OrderedDict[str, str]" = OrderedDict([
@@ -108,12 +109,12 @@ class BlinkDetector:
 
 
 class HandPauseController:
-    """Open palm -> fist pauses; fist -> open palm resumes.
+    """A stable fist pauses control; a stable open palm resumes it.
 
-    A fist only pauses when an open palm was the previously stable pose, so a
-    stray fist cannot pause control. Intermediate half-curled poses ("other")
-    and brief tracking losses do not erase the last stable pose, which lets
-    the natural open -> closing -> fist transition work.
+    Accepting any stable fist (not only a fist that follows a previously seen
+    open palm) makes the gesture work even if the app starts while the hand is
+    already closing; the natural open -> closing -> fist transition passes
+    through "other" frames which do not reset the candidate counter.
     """
 
     def __init__(self, frames: int = 2, enabled: bool = True) -> None:
@@ -154,14 +155,14 @@ class HandPauseController:
                 self._count = 0
                 return "resume"
             return None
-        if pose == "open":
-            self.last_pose = "open"
-        elif pose == "fist" and self.last_pose == "open":
+        if pose == "fist":
             self.paused = True
             self.last_pose = "fist"
             self._candidate = None
             self._count = 0
             return "pause"
+        if pose == "open":
+            self.last_pose = "open"
         return None
 
 
@@ -172,11 +173,25 @@ def pose_from_hand(observation: Optional[HandObservation], cfg: Optional[Setting
     f = extract_features(observation.points, observation.aspect, observation.world_points)
     if f.is_fist:
         return "fist"
-    if all(f.extended.values()):
-        near = 0.45
+    if sum(1 for v in f.extended.values() if v) >= 3:
+        near = 0.35
         if f.pinch_index > near and f.pinch_middle > near:
             return "open"
     return "other"
+
+
+def hand_occludes_eyes(face: Optional[FaceObservation], hand: Optional[HandObservation]) -> bool:
+    """True when any hand landmark falls inside either detected eye box."""
+    if face is None or hand is None:
+        return False
+    boxes = [b for b in (face.left_eye_box, face.right_eye_box) if b is not None]
+    if not boxes:
+        return False
+    for hx, hy in hand.points:
+        for (x0, y0, x1, y1) in boxes:
+            if x0 <= hx <= x1 and y0 <= hy <= y1:
+                return True
+    return False
 
 
 def _blink_action(kind: str) -> List[Action]:
@@ -190,20 +205,33 @@ def _blink_action(kind: str) -> List[Action]:
 
 
 class HeadControlEngine:
-    def __init__(self, cfg: Settings) -> None:
+    OCCLUSION_COOLDOWN_S = 0.25
+
+    def __init__(self, cfg: Settings, using_personal_model: bool = False) -> None:
         self.cfg = cfg
         self.enabled = bool(cfg.head_start_enabled)
-        self.blink = BlinkDetector(cfg.blink_threshold, cfg.blink_min_ms, cfg.blink_max_ms)
+        self.using_personal_model = bool(using_personal_model)
+        threshold = cfg.eye_model_threshold if self.using_personal_model else cfg.blink_threshold
+        self.blink = BlinkDetector(threshold, cfg.blink_min_ms, cfg.blink_max_ms, hysteresis=0.08)
         self.hand = HandPauseController(cfg.head_hand_frames, cfg.head_hand_pause)
-        self._fx = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
-        self._fy = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
-        self._prev_filtered = None
+        self._f_trans_x = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
+        self._f_trans_y = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
+        self._f_rot_x = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
+        self._f_rot_y = OneEuroFilter(cfg.head_min_cutoff, cfg.head_beta, cfg.d_cutoff)
+        self._prev_trans: Optional[Tuple[float, float]] = None
+        self._prev_rot: Optional[Tuple[float, float]] = None
+        self._motion_source: Optional[str] = None
         self._last_move_t: Optional[float] = None
         self._has_face = False
+        self._t_now = 0.0
+        self._occlusion_until = -1.0
+        self._occluded_now = False
         self.last_blink_left = 0.0
         self.last_blink_right = 0.0
         self.last_blink_event: Optional[str] = None
         self.last_hand_transition: Optional[str] = None
+        self.last_hand_pose: Optional[str] = None
+        self.motion_source: str = "nose"
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -218,24 +246,33 @@ class HeadControlEngine:
             return "hand pause (fist); open palm to resume"
         if not self._has_face:
             return "no face"
+        if self._occluded_now:
+            return "eye occluded (hand)"
         if self.cfg.blink_enabled and self.blink.any_closed:
             return "eyes closed (blink)"
         return "head tracking"
 
     def _reset_motion(self) -> None:
-        self._fx.reset()
-        self._fy.reset()
-        self._prev_filtered = None
+        self._f_trans_x.reset()
+        self._f_trans_y.reset()
+        self._f_rot_x.reset()
+        self._f_rot_y.reset()
+        self._prev_trans = None
+        self._prev_rot = None
+        self._motion_source = None
         self._last_move_t = None
 
     def _reset_transient(self) -> None:
         self._reset_motion()
         self.blink.reset()
         self._has_face = False
+        self._occlusion_until = -1.0
+        self._occluded_now = False
         self.last_blink_left = 0.0
         self.last_blink_right = 0.0
         self.last_blink_event = None
         self.last_hand_transition = None
+        self.last_hand_pose = None
 
     def set_enabled(self, enabled: bool) -> List[Action]:
         enabled = bool(enabled)
@@ -255,14 +292,28 @@ class HeadControlEngine:
         return _blink_action(kind)
 
     # ------------------------------------------------------------------ step
-    def update(self, t: float, face: Optional[FaceObservation], hand_pose: Optional[str]) -> List[Action]:
+    def update(
+        self,
+        t: float,
+        face: Optional[FaceObservation],
+        hand_pose: Optional[str],
+        pose: Optional[PoseObservation] = None,
+        eye_occluded: bool = False,
+    ) -> List[Action]:
         actions: List[Action] = []
         cfg = self.cfg
+        self._t_now = float(t)
+        self.last_hand_pose = hand_pose
         self.last_blink_event = None
         self.last_hand_transition = None
         if not self.enabled:
             self._reset_transient()
             return actions
+
+        if eye_occluded:
+            self._occlusion_until = t + self.OCCLUSION_COOLDOWN_S
+        occluded = t < self._occlusion_until
+        self._occluded_now = bool(occluded)
 
         transition = self.hand.update(hand_pose if cfg.head_hand_pause else None)
         if transition is not None:
@@ -275,6 +326,7 @@ class HeadControlEngine:
             self._reset_motion()
             self.blink.reset()
             self._has_face = False
+            self._occluded_now = False
             self.last_blink_left = 0.0
             self.last_blink_right = 0.0
             return actions
@@ -283,7 +335,7 @@ class HeadControlEngine:
         self.last_blink_left = float(face.blink_left)
         self.last_blink_right = float(face.blink_right)
 
-        if paused or not cfg.blink_enabled:
+        if paused or not cfg.blink_enabled or occluded:
             self.blink.reset()
             event = None
             any_closed = False
@@ -298,20 +350,68 @@ class HeadControlEngine:
         if paused:
             self._reset_motion()
             return actions
+        if occluded:
+            # Hand/fist covers an eye: blendshapes read the covered eye as
+            # closed and the face landmarks may jump; hold still and never click.
+            self._reset_motion()
+            return actions
         if any_closed:
             # Freeze the pointer while an eye is closed so the click lands on
             # a steady target; motion re-seeds after the eyes reopen.
             self._reset_motion()
             return actions
 
-        fx = self._fx(face.nose_x, t)
-        fy = self._fy(face.nose_y, t)
-        if self._prev_filtered is None:
-            self._prev_filtered = (fx, fy)
+        # Translation reference: shoulder centre when available (whole-body /
+        # head translation), otherwise the nose point itself.
+        # Rotation reference: nose relative to shoulders (or, without pose,
+        # nose relative to the eye midpoint from facial landmarks). Turning
+        # or tilting the head in place moves the rotation reference while the
+        # shoulders stay put; it is added with its own gain.
+        pose_ok = bool(pose is not None and cfg.head_use_shoulders)
+        if pose_ok:
+            source = "shoulders"
+            trans_raw_x, trans_raw_y = float(pose.shoulder_x), float(pose.shoulder_y)
+            rot_raw: Optional[Tuple[float, float]] = (face.nose_x - float(pose.shoulder_x), face.nose_y - float(pose.shoulder_y))
+        elif face.eye_mid_x is not None and face.eye_mid_y is not None:
+            source = "face"
+            trans_raw_x, trans_raw_y = face.nose_x, face.nose_y
+            rot_raw = (face.nose_x - face.eye_mid_x, face.nose_y - face.eye_mid_y)
+        else:
+            source = "nose"
+            trans_raw_x, trans_raw_y = face.nose_x, face.nose_y
+            rot_raw = None
+        if source != self._motion_source:
+            # switching reference (pose appears/disappears): re-seed filters
+            self._f_trans_x.reset(); self._f_trans_y.reset()
+            self._f_rot_x.reset(); self._f_rot_y.reset()
+            self._prev_trans = None
+            self._prev_rot = None
+            self._motion_source = source
+            self._last_move_t = None
+        self.motion_source = source
+        tx = self._f_trans_x(trans_raw_x, t)
+        ty = self._f_trans_y(trans_raw_y, t)
+        if rot_raw is not None:
+            rx = self._f_rot_x(rot_raw[0], t)
+            ry = self._f_rot_y(rot_raw[1], t)
+        else:
+            rx = ry = 0.0
+        if self._prev_trans is None:
+            self._prev_trans = (tx, ty)
+            self._prev_rot = (rx, ry) if rot_raw is not None else None
             self._last_move_t = t
             return actions
-        prev_x, prev_y = self._prev_filtered
-        self._prev_filtered = (fx, fy)
+        prev_tx, prev_ty = self._prev_trans
+        self._prev_trans = (tx, ty)
+        d_trans_x = tx - prev_tx
+        d_trans_y = ty - prev_ty
+        if rot_raw is not None and self._prev_rot is not None:
+            d_rot_x = rx - self._prev_rot[0]
+            d_rot_y = ry - self._prev_rot[1]
+            self._prev_rot = (rx, ry)
+        else:
+            d_rot_x = d_rot_y = 0.0
+            self._prev_rot = (rx, ry) if rot_raw is not None else None
         if self._last_move_t is None:
             dt = 1.0 / 30.0
         else:
@@ -319,10 +419,11 @@ class HeadControlEngine:
             if dt <= 1e-4 or dt > 0.5:
                 dt = 1.0 / 30.0
         self._last_move_t = t
-        dx_n = fx - prev_x
-        dy_n = fy - prev_y
         if cfg.mirror:
-            dx_n = -dx_n
+            d_trans_x = -d_trans_x
+            d_rot_x = -d_rot_x
+        dx_n = d_trans_x + cfg.head_rotation_gain_x * d_rot_x
+        dy_n = d_trans_y + cfg.head_rotation_gain_y * d_rot_y
         dz = cfg.head_deadzone
         ex = 0.0 if abs(dx_n) <= dz else math.copysign(abs(dx_n) - dz, dx_n)
         ey = 0.0 if abs(dy_n) <= dz else math.copysign(abs(dy_n) - dz, dy_n)

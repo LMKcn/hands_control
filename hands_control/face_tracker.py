@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import threading
 import time
-from typing import Optional
+from typing import Optional, Tuple
 
 
 @dataclass
@@ -34,6 +34,12 @@ class FaceObservation:
     nose_y: float
     blink_left: float = 0.0
     blink_right: float = 0.0
+    # facial geometry for rotation-proxy head control and personal eye models
+    eye_mid_x: Optional[float] = None
+    eye_mid_y: Optional[float] = None
+    eye_dist: float = 0.0
+    left_eye_box: Optional[Tuple[float, float, float, float]] = None   # subject's left eye (image right)
+    right_eye_box: Optional[Tuple[float, float, float, float]] = None  # subject's right eye (image left)
 
 
 class FaceTracker:
@@ -82,6 +88,28 @@ class FaceTracker:
         if len(pts) < 2:
             return None
         nose = pts[1]
+        eye_mid_x = eye_mid_y = None
+        eye_dist = 0.0
+        left_box = right_box = None
+        try:
+            if len(pts) > 263:
+                lc = ((pts[362].x + pts[263].x) * 0.5, (pts[362].y + pts[263].y) * 0.5)  # subject's left eye (image right)
+                rc = ((pts[33].x + pts[133].x) * 0.5, (pts[33].y + pts[133].y) * 0.5)    # subject's right eye (image left)
+                eye_mid_x = (lc[0] + rc[0]) * 0.5
+                eye_mid_y = (lc[1] + rc[1]) * 0.5
+                eye_dist = max(0.02, abs(lc[0] - rc[0]))
+
+                def _box(c: Tuple[float, float], w: float) -> Tuple[float, float, float, float]:
+                    half_w = max(0.03, w * 0.72)
+                    half_h = max(0.018, w * 0.42)
+                    return (c[0] - half_w, c[1] - half_h, c[0] + half_w, c[1] + half_h)
+
+                left_box = _box(lc, abs(pts[362].x - pts[263].x))
+                right_box = _box(rc, abs(pts[33].x - pts[133].x))
+        except Exception:
+            eye_mid_x = eye_mid_y = None
+            eye_dist = 0.0
+            left_box = right_box = None
         blends = {}
         face_blends = getattr(result, "face_blendshapes", None) or []
         if face_blends and face_blends[0]:
@@ -94,6 +122,11 @@ class FaceTracker:
             nose_y=float(nose.y),
             blink_left=blends.get("eyeBlinkLeft", 0.0),
             blink_right=blends.get("eyeBlinkRight", 0.0),
+            eye_mid_x=eye_mid_x,
+            eye_mid_y=eye_mid_y,
+            eye_dist=float(eye_dist),
+            left_eye_box=left_box,
+            right_eye_box=right_box,
         )
 
     def close(self) -> None:

@@ -95,5 +95,13 @@
   "blink_right_action": "right_click",
   "head_hand_pause": true,
   "head_hand_frames": 2,
-  "head_hand_interval": 3
+  "head_hand_interval": 3,
+  "pose_model_path": "models/pose_landmarker_lite.task",
+  "head_use_shoulders": true,
+  "head_pose_interval": 3,
+  "head_rotation_gain_x": 1.5,
+  "head_rotation_gain_y": 1.5,
+  "eye_model_enabled": true,
+  "eye_model_path": "eye_model.json",
+  "eye_model_threshold": 0.5
 }

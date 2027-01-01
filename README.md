@@ -2,10 +2,10 @@
 
 用摄像头控制 Windows 鼠标：**内置 eVIacam 增强头部控制（头动移指针、眨眼/左右单眼眨眼点击、握拳暂停/张开恢复）＋ 手势隔空触控板（相对/绝对/偏移速度，当前搁置但保留可用）**。画面全部在本机处理，不上传云端；可打包成单个 exe。
 
-- 当前版本：**v0.5.0（搁置手势、内置 eVIacam 增强头部控制：眨眼/单眼眨眼点击、握拳暂停；GUI 重构为手势/eVIacam/全局三大区；新增单文件 exe 构建，2027-01-01）**
+- 当前版本：**v0.5.1（修复握拳暂停失效、手遮眼不再误判闭眼；新增个人睁/闭眼自训练模型（小眼睛适配）；肩部作参考点的平移/转头抬头分离跟踪；eVIacam 页布局修正，2027-01-01）**
 - 平台：Windows 10 / 11 x64
-- 技术栈：主机 Python 3.12+（实测 3.12.10 / 3.15.3）+ MediaPipe Tasks `HandLandmarker`（手势 + 握拳暂停）与 `FaceLandmarker`（头部移动 + 52 个 blendshapes 中的 `eyeBlinkLeft/Right`）+ OpenCV 取流/预览；PyInstaller 打包单文件 exe
-- 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task`、`models/face_landmarker.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）；v0.4.x 的外部 eViacam 启动模块 `eviacam.py` 保留作历史/兼容，v0.5.0 GUI 不再调用外部 eViacam（GPLv3 程序不随本仓库分发）
+- 技术栈：主机 Python 3.12+（实测 3.12.10 / 3.15.3）+ MediaPipe Tasks `HandLandmarker`（手势 + 握拳暂停）、`FaceLandmarker`（头部移动 + 52 个 blendshapes 中的 `eyeBlinkLeft/Right`）与 `PoseLandmarker` lite（肩部参考点）+ OpenCV 取流/预览；PyInstaller 打包单文件 exe
+- 开源许可：MIT（本仓库代码）；模型 `models/hand_landmarker.task`、`models/face_landmarker.task`、`models/pose_landmarker_lite.task` 来自 Google MediaPipe 官方模型库（Apache-2.0）；v0.4.x 的外部 eViacam 启动模块 `eviacam.py` 保留作历史/兼容，v0.5.0 GUI 不再调用外部 eViacam（GPLv3 程序不随本仓库分发）
 
 ---
 
@@ -26,10 +26,13 @@
 | 实时预览窗：骨架、当前手势、FPS、推理耗时 | ✅ 已实现 |
 | **预览窗置顶**：可勾选“预览窗固定在最上层（置顶）”（`preview_always_on_top` / `--preview-on-top`） | ✅ v0.4.1 |
 | **内置 eVIacam 增强头部控制**：MediaPipe Face Landmarker 鼻尖跟踪 → 相对移动指针；灵敏度/加速度/平滑/静止死区可调；不再依赖外部 `eViacam.exe`，没有顶部点击选项栏 | ✅ v0.5.0 |
+| **肩部参考点 + 转头/抬头跟踪**：`PoseLandmarker` lite 取双肩中点作平移参考（肩与鼻一起移动=身体平移；肩不动而鼻尖相对肩移动=转头/抬头），旋转分量乘可调附加增益（可负值反向）；肩丢失时回退眼中点/鼻尖 | ✅ v0.5.1 |
 | **眨眼 / 左右单眼眨眼点击**：双眼、左眼、右眼分别映射（默认双眼=左键单击、左眨=左键单击、右眨=右键单击）；默认单次闭合 ≥200 ms（可调 30–2000 ms），阈值可调；闭眼期间指针冻结 | ✅ v0.5.0 |
-| **握拳暂停 / 张开手掌恢复**：画面中先张开手掌再握成拳 → 暂停头部控制；握拳后再张开成手掌 → 恢复；独立握拳不触发 | ✅ v0.5.0 |
+| **握拳暂停 / 张开手掌恢复**：画面中出现稳定握拳 → 暂停头部控制；稳定张开手掌 → 恢复（v0.5.1 修复：帧间保持上次手部姿势，握拳不再要求先张开手掌；原先空帧清空稳定计数导致握拳不暂停） | ✅ v0.5.1 |
+| **手/拳遮挡眼睛抑制**：手部关键点落入眼框时暂停该段闭眼判定 0.25 s，冻结指针、不触发点击，不再把被手遮住的眼睛误判为闭眼 | ✅ v0.5.1 |
+| **个人睁/闭眼模型（小眼睛适配）**：校准窗口对用户的睁眼/闭眼帧手动打分（`O` 记睁眼、`C` 记闭眼、`T` 训练并保存 `eye_model.json`），每眼一个 24×12 灰度眼图 + blendshape 的逻辑回归分类器，运行时替换通用 eyeBlink 分数，阈值可调 | ✅ v0.5.1 |
 | **GUI 三大区重构**：手势控制 / eVIacam 头部控制各自包含全部调节项、保存与启动按钮；摄像头/预览置顶/模型/日志等共享项归入「全局设置」 | ✅ v0.5.0 |
-| **单文件 exe**：PyInstaller 将 GUI、手势与头部引擎、MediaPipe 模型打包为一个 `hands_control.exe`（约 145 MB，VM 实测可运行） | ✅ v0.5.0 |
+| **单文件 exe**：PyInstaller 将 GUI、手势与头部引擎、MediaPipe 模型（手/人脸/姿态）打包为一个 `hands_control.exe`（约 151 MB，主机/VM 实测可运行；主机请用 `run_exe.cmd`） | ✅ v0.5.1 |
 | 相对 / 绝对 / 偏移速度三种指针模式、灵敏度/加速度/阈值全部可配置 | ✅ v0.4.0 |
 | **Tkinter 控制台 GUI**：常用参数、灵敏度滑杆、映射增删改、保存/干跑/启动/暂停/停止、头部控制页签 | ✅ v0.4.0 |
 | **自定义手势 → 鼠标动作映射**：左键、右键、滚轮（跟随/向上/向下）、上移/下移/左移/右移、跟随手掌 | ✅ v0.2.0 |
@@ -95,26 +98,45 @@
   * 双眼同闭（两眼闭合时长都 ≥ 最短时长）→ 双眼动作；只闭一眼（另一眼未达到最短闭合，哪怕有短暂串扰）→ 该单眼动作；短于最短时长的自然瞬目被忽略。
   * **闭眼期间指针冻结**（不移动），点击在睁眼时触发，避免眨眼时指针漂移；人脸丢失会中止未完成的闭合、不触发点击。
   * 预览窗左上角实时显示 `L open/CLOSED 0.xx  R open/CLOSED 0.xx`（eyeBlink 分数），便于按自己的眼镜/眼型微调阈值和时长。
-- **握拳暂停 / 张开手掌恢复**：手部模型每 3 帧（`head_hand_interval=3`）检测一次，连续 2 帧（`head_hand_frames=2`）稳定后确认姿势。**先出现过张开手掌（四指伸直、拇指张开），再把张开的手握成拳** → 暂停头部控制（不移动指针、不触发眨眼点击，状态显示 `hand pause (fist); open palm to resume`）；**握拳后再张开成手掌** → 恢复。单独的握拳（没有先张开手掌）不会暂停；张开→半握→拳的自然过渡帧不会丢失「张开」状态。暂停期间手离开画面再以张开手掌回来也会恢复。
-- **不再有顶部点击栏**：v0.5.0 的 eVIacam 头部控制是内置引擎，只有可选的预览窗（鼻尖十字、双眼分数/开闭、手部骨架、动作图例，可在全局设置中置顶），没有原版 eViacam 的顶部点击选项栏；原版 eViacam 的停留点击由眨眼/单眼眨眼点击替代。
-- **命令行**：`python -m hands_control --head`（或 exe `hands_control.exe --head --config config.json [--dry-run] [--no-preview] [--duration 10]`），`--face-model PATH` 可指定人脸模型。
-- **性能实测**：主机 Face Landmarker 推理均值 ~10 ms、VM ~10 ms，手部每 3 帧一次约 13–14 ms；VM 4 vCPU 下真实摄像头 head 模式 **29.8–30.0 fps**，主机 29.98 fps。
+- **握拳暂停 / 张开手掌恢复**：手部模型每 3 帧（`head_hand_interval=3`）检测一次，连续 2 帧（`head_hand_frames=2`）稳定后确认姿势；帧间保持上一次手部姿势（v0.5.1 修复）。**稳定握拳** → 暂停头部控制（不移动指针、不触发眨眼点击，状态显示 `hand pause (fist); open palm to resume`）；**稳定张开手掌** → 恢复。v0.5.1 起握拳本身即可暂停，不再要求先出现过张开手掌（详见下方 v0.5.1 小节）。
+- **不再有顶部点击栏**：v0.5.0 的 eVIacam 头部控制是内置引擎，只有可选的预览窗（鼻尖十字、肩线/肩中点、双眼分数/开闭、手部骨架、`hand=... src=...`、动作图例，可在全局设置中置顶），没有原版 eViacam 的顶部点击选项栏；原版 eViacam 的停留点击由眨眼/单眼眨眼点击替代。
+- **命令行**：`python -m hands_control --head`（或 exe `hands_control.exe --head --config config.json [--dry-run] [--no-preview] [--duration 10]`），`--face-model PATH` 可指定人脸模型，`--pose-model PATH` 可指定肩部姿态模型；`--calibrate-eyes` 打开个人眨眼模型校准窗口。
+- **性能实测**：主机 Face Landmarker 推理均值 ~10 ms、VM ~10 ms，手部每 3 帧一次约 13–14 ms；v0.5.1 新增 Pose lite 每 3 帧一次约 13–15 ms；VM 4 vCPU 下真实摄像头 head 模式 **29.8–30.0 fps**，主机（face+hand+pose）29.75–29.8 fps。
 
-**当前 GUI（v0.5.0）三大区**（顶部标签页；每个控制区自带保存/启动按钮，底部只保留全局状态栏）：
+### v0.5.1：握拳暂停修复、遮眼抑制、个人眼模型、肩部参考转头
+
+- **握拳暂停失效的根因与修复**：之前 `run_head` 只在每 3 帧运行手部检测的那一帧把 `hand_pose` 传给引擎，中间帧传 `None`；`HandPauseController` 见 `None` 就清零「连续 2 帧」候选计数，所以握拳永远达不到确认条件。现在帧间保持 `last_hand_pose`，`HandPauseController` 改为**任何稳定 fist 即暂停**、稳定 open 即恢复，`other/None` 只清零候选计数、不清已暂停状态；`pose_from_hand` 的 open 判定放宽为 ≥3 指伸直且食指/中指捏合比 > 0.35。主机真实摄像头实测：`hand pose=fist` → 下一行 `hand pause (paused=True)`，状态切到 `hand pause (fist); open palm to resume`，此后不再产生 `move`。
+- **手/拳遮挡眼睛不再误判闭眼**：`FaceObservation` 新增 `eye_mid_x/y`、`eye_dist`、`left_eye_box`、`right_eye_box`（眼框按两眼内/外眼角宽度归一化）。`hand_occludes_eyes(face, hand)` 检查任一手部关键点是否落入任一眼框；命中时引擎进入 0.25 s 遮挡冷却，重置眨眼检测器、冻结指针、不触发点击，状态显示 `eye occluded (hand)`。`run_head` 每帧用最近一次手部检测结果计算遮挡。
+- **个人睁/闭眼模型（小眼睛/眼镜适配）**：`eye_model.py` 对每只眼取 24×12 灰度归一化眼部 patch（由原始 RGB + 眼框裁剪，共 512 维）加上 eyeBlink 分数（共 289 维），每眼训练一个 L2 逻辑回归分类器（`train_eye_classifier`），保存到 `eye_model.json`（含 mean/std/weights/bias/样本数/阈值/训练时间）。每类每眼最少 3 个样本、建议 8+ 个。运行时若 `eye_model_enabled` 且文件存在，`run_head` 用 `predict_proba` 替换左右眼 eyeBlink 分数（模型读取失败或无眼框时自动回退 blendshape），并采用 `eye_model_threshold`（GUI 可调 0.1–0.9，默认 0.50）作为开闭阈值；启动日志打印 `eye_model=personal` 与已加载样本数。
+  - **怎么训练**：GUI「eVIacam 头部控制」→ 眨眼区「采集/训练个人眨眼模型…」按钮（或命令行 `python -m hands_control --calibrate-eyes`）。弹出校准窗口标题 `eye calibration - O=open  C=closed  T=train+save  Q=quit`：
+    * 睁眼正对镜头按 **`O`**（或 `1`）记录一次睁眼样本；
+    * 闭眼按 **`C`**（或 `0`）记录一次闭眼样本；建议各 8–12 次，距离/角度/光照略有变化，不要只在一个位置连按；建议每类每眼 ≥ 3，个别情况低于 3 时训练会提示样本不足；
+    * 按 **`T`**（或 `S`）训练并保存 `eye_model.json`，窗口显示训练集准确率；
+    * `R` 清空已采样本；`Q`/`Esc` 退出。
+    * 模型文件位置：源码运行时在仓库根目录，exe 运行时在 exe 同目录（即 `%LOCALAPPDATA%\hands_control\app\eye_model.json`，已 gitignore）。GUI 的「个人模型：…」状态标签会显示是否已训练、样本数与阈值。
+- **肩部参考点 + 转头/抬头分离**：`pose_tracker.py` 用 MediaPipe `PoseLandmarker` lite（`models/pose_landmarker_lite.task`，5.8 MB）每 3 帧取左右肩（landmark 11/12，可见性阈值 0.30）中点与宽度。`HeadControlEngine` 运动分解：
+  * 有肩时：平移分量 = 肩中点位移（肩与鼻一起动 = 身体平移），旋转分量 = 鼻尖 − 肩中点的相对位移（肩不动而鼻动 = 转头/抬头）；
+  * 无肩但有眼中点时：平移 = 鼻尖位移，旋转 = 鼻尖 − 眼中点；极旧版本无肩时用鼻尖本身；
+  * 有效位移 = 平移 + `head_rotation_gain_x/y` × 旋转（默认 1.5，GUI 可调 -5..5，配置允许 -8..8，负值反向）；平移、旋转各自做 1-Euro 滤波；参考源切换（肩丢失/恢复）时重置基线避免跳变。
+  * 配置：`pose_model_path`、`head_use_shoulders`（默认 true）、`head_pose_interval`（默认 3）、`head_rotation_gain_x/y`。
+- **GUI 布局修正**：eVIacam 页控件增多后底部按钮和状态行被挤出窗口；手势页与 eVIacam 页改为先 `pack(side="bottom")` 预留操作按钮/状态行/运行时选项，再放可扩展的设置区；eVIacam 页压缩了提示文字，VM 截图确认三页内容与底部按钮全部可见。
+- **测试**：主机与 VM 均 **152 项单测通过**（新增个人眼模型 10 项、遮挡几何/抑制、平移 vs 转头分解、旋转增益正负、无肩眼中点回退、pose 丢失、个人阈值、配置钳制与 CLI）。
+
+**当前 GUI（v0.5.1）三大区**（顶部标签页；每个控制区自带保存/启动按钮，底部只保留全局状态栏）：
 
 | 大区 | 内容 | 保存/启动按钮 |
 |---|---|---|
 | **手势控制** | 子页签「灵敏度与控制」「手势 → 鼠标动作」；相对/绝对/偏移速度、灵敏度、加速度、平滑、beta、四向速度、偏移增益/死区、滚轮与捏合/点击/拖拽参数；运行时选项：握拳冻结、启动即启用。 | `保存手势配置`、`保存并干跑测试`、`保存并启动手势控制`、`暂停/恢复(F8)`、`停止(F9)` |
-| **eVIacam 头部控制** | 头部移动：水平/垂直灵敏度、加速度、静止平滑、beta、静止死区、人脸模型路径、眨眼闭合阈值；眨眼/单眼眨眼点击：启用、最短/最长闭合时长、双眼/左眼/右眼动作映射；握拳暂停：启用手势暂停、启动即启用。 | `保存 eVIacam 配置`、`保存并干跑测试`、`保存并启动头部控制`、`暂停/恢复(F8)`、`停止(F9)` |
+| **eVIacam 头部控制** | 头部移动：水平/垂直灵敏度、加速度、静止平滑、beta、静止死区、**用肩部作参考点**、**转头/抬头附加增益 X/Y**、人脸模型路径；眨眼/单眼眨眼点击：启用、最短/最长闭合时长、眨眼闭合阈值、双眼/左眼/右眼动作映射、**小眼睛适配（优先个人眨眼模型）**、**个人模型闭眼概率阈值**、**采集/训练个人眨眼模型…** 按钮与状态；握拳暂停：启用手势暂停、启动即启用。 | `保存 eVIacam 配置`、`保存并干跑测试`、`保存并启动头部控制`、`暂停/恢复(F8)`、`停止(F9)` |
 | **全局设置** | 摄像头采集（编号/宽高/帧率/后端/像素格式/镜像）；预览窗与全局界面（显示预览、预览置顶、日志间隔、逻辑屏宽高、verbose）；识别模型与置信度（手部模型、检测/跟踪置信度）；热键说明。 | `保存全局设置`、`另存为…`、`恢复全部默认参数` |
 
 > 每个页签的保存/启动按钮都会把当前全部设置写入同一个 `config.json`（配置不入库）。手势控制与头部控制互斥：启动一方自动停掉另一方。eVIacam 页的「最短闭合时长」默认 200 ms，可直接用右侧 Spinbox 输入或点箭头调整；全部滑块仍支持方向键微调。
 
-### 单文件 exe（v0.5.0）
+### 单文件 exe（v0.5.1）
 
-- 已构建：`release\hands_control.exe`（约 145 MB，`release/` 已 gitignore，不入库）。启动头部/手势控制时 GUI 会用同一个 exe 加命令行参数（`--head` 或默认手势）启动子进程，并在 exe 同目录写 `config.json`、`hands_control-run.log`、`hands_control-head-run.log`。
+- 已构建：`release\hands_control.exe`（v0.5.1：150,028,784 字节 ≈ 143 MiB，SHA-256 `B514DC9A6E30E18CD1F2E0B0904E6041DDEAD23949E2440FC80E8F96F99DB498`；`release/` 已 gitignore，不入库）。启动头部/手势控制时 GUI 会用同一个 exe 加命令行参数（`--head` 或默认手势）启动子进程，并在 exe 同目录写 `config.json`、`hands_control-run.log`、`hands_control-head-run.log`。
 - **主机上请用 `run_exe.cmd` 启动**：DSH 工作区目录带 Low 完整性标签，直接双击 `release\hands_control.exe` 会因 PyInstaller 无法在普通 `%TEMP%` 创建 `_MEI` 解压目录而弹 `Error: Could not create temporary directory!`。`run_exe.cmd` 会先把 exe 复制到 `%LOCALAPPDATA%\hands_control\app\hands_control.exe`（Medium 完整性，工作区外）再启动；配置与日志就在该目录。也可手动把 `release\hands_control.exe` 复制到任意普通文件夹后双击。
-- 重新构建（需 Python 3.12 环境已装 requirements 与 PyInstaller）：`python tools/build_exe.py`，输出 `release\hands_control.exe`。入口是 `tools/app_entry.py`（无参数/`--gui` → GUI，其余参数 → CLI）；打包内容包含 `models/hand_landmarker.task`、`models/face_landmarker.task`、`tools/bin/winrt_camera.exe`、`config.example.json`、mediapipe/OpenCV/matplotlib 等依赖。
+- 重新构建（需 Python 3.12 环境已装 requirements 与 PyInstaller）：`python tools/build_exe.py`，输出 `release\hands_control.exe`。入口是 `tools/app_entry.py`（无参数/`--gui` → GUI，其余参数 → CLI）；打包内容包含 `models/hand_landmarker.task`、`models/face_landmarker.task`、`models/pose_landmarker_lite.task`、`tools/bin/winrt_camera.exe`、`config.example.json`、mediapipe/OpenCV/matplotlib 等依赖。个人眼模型 `eye_model.json` 不打进 exe，由校准窗口在 exe 同目录生成。
 - exe 是未签名文件；若从网络/Wiki 下载经浏览器触发 Mark-of-the-Web，Windows SmartScreen 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可；本地构建/拷贝（无 MOTW）不会弹。需要给公众分发并消除提示，需要购买公信 CA 的代码签名证书（OV/EV 或云签名）并积累信誉；自签名证书（像之前 `drop` 的 `CN=LMKdsh`）只在本机导入根证书后有效，对别人无效、也不能消除 SmartScreen。
 
 ## 三、快速开始
@@ -126,8 +148,8 @@
 setup_runtime.cmd
 # 或者手动：
 python -m pip install -r requirements.txt
-# 模型 models/hand_landmarker.task 与 models/face_landmarker.task 已随仓库提供，删了才需要：
-# python tools\download_model.py --model hand   /   python tools\download_model.py --model face
+# 模型 models/hand_landmarker.task、models/face_landmarker.task、models/pose_landmarker_lite.task 已随仓库提供，删了才需要：
+# python tools\download_model.py --model hand   /   --model face   /   --model pose
 ```
 
 先安全试跑（只记录动作，**不会动真实鼠标**）：
@@ -256,7 +278,7 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | `eviacam_camera_backend` | `auto` | `EVIACAM_CAMERA_BACKEND`：auto/dshow/msmf |
 | `eviacam_adaptive` | `true` | `EVIACAM_CAMERA_ADAPTIVE`：处理过载时逐级降低追踪分辨率（`false`=始终原生分辨率） |
 
-**v0.5.0 内置 eVIacam 增强头部控制字段**（GUI「eVIacam 头部控制」页读写；均缺失时用默认值）：
+**v0.5.0 / v0.5.1 内置 eVIacam 增强头部控制字段**（GUI「eVIacam 头部控制」页读写；均缺失时用默认值）：
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
@@ -267,11 +289,18 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | `head_deadzone` | `0.002` | 每帧归一化位移死区（0–0.05），滤掉微抖 |
 | `blink_enabled` | `true` | 启用眨眼/单眼眨眼点击 |
 | `blink_min_ms` / `blink_max_ms` | `200` / `1500` | 单次闭合时长下限（默认 200ms，可调 30–2000）/上限（0=不限） |
-| `blink_threshold` | `0.60` | `eyeBlinkLeft/Right` 判定闭眼的 blendshape 分数（0.20–0.98） |
+| `blink_threshold` | `0.60` | `eyeBlinkLeft/Right` 判定闭眼的 blendshape 分数（0.20–0.98）；使用个人模型时改用 `eye_model_threshold` |
 | `blink_both_action` / `blink_left_action` / `blink_right_action` | `left_click` / `left_click` / `right_click` | 双眼 / 仅左眼 / 仅右眼动作：`none`、`left_click`、`right_click`、`double_click` |
-| `head_hand_pause` | `true` | 启用握拳暂停（张开手掌→握拳暂停；握拳→张开手掌恢复） |
+| `head_hand_pause` | `true` | 启用握拳暂停（稳定握拳→暂停；稳定张开手掌→恢复，v0.5.1 起握拳本身即可暂停） |
 | `head_hand_frames` / `head_hand_interval` | `2` / `3` | 手部姿势稳定确认帧数 / 每几帧运行一次手部模型 |
 | `head_start_enabled` | `true` | 头部控制启动后立即启用（否则先暂停按 F8） |
+| `pose_model_path` | `models/pose_landmarker_lite.task` | MediaPipe Pose Landmarker lite 模型路径（v0.5.1） |
+| `head_use_shoulders` | `true` | 用双肩中点作平移参考、鼻尖相对肩作转头/抬头旋转分量（v0.5.1） |
+| `head_pose_interval` | `3` | 每几帧运行一次姿态模型（1–10，v0.5.1） |
+| `head_rotation_gain_x` / `head_rotation_gain_y` | `1.5` / `1.5` | 转头/抬头旋转分量附加增益（配置 -8..8，GUI -5..5，负值反向；v0.5.1） |
+| `eye_model_enabled` | `true` | 若 `eye_model.json` 存在则优先使用个人眨眼模型（v0.5.1） |
+| `eye_model_path` | `eye_model.json` | 个人眼模型文件（源码运行在仓库根，exe 运行在 exe 同目录；gitignore；v0.5.1） |
+| `eye_model_threshold` | `0.50` | 个人模型闭眼概率阈值（0.1–0.9，v0.5.1） |
 
 > 触发误拖/误点击：先把 `pinch_on` 调到 `0.26~0.28`、`pinch_fast_on` 调到 `0.18~0.20`，或把「拖拽启动按住时间」加大到 250–300 ms；若觉得点击不够灵敏，把 `pinch_fast_on` 调回 `0.22~0.24`。也可先 `--dry-run --verbose` 看日志动作。
 
@@ -330,16 +359,36 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 | **主机单文件 exe 实测（2027-01-01）** | 直接运行工作区内 `release\hands_control.exe` 复现 `Error: Could not create temporary directory!`（Low 完整性进程无法在普通 `%TEMP%` 建 PyInstaller 解压目录）；按 `run_exe.cmd` 方式复制到 `%LOCALAPPDATA%\hands_control\app\hands_control.exe` 后：`--head --dry-run --no-preview --duration 6` exit 0，`frames=177 elapsed_s=6.033 loop_fps=29.34 face_infer_avg=10.25ms hand_infer_avg=13.06ms exit_code=0`（测试时镜头前无人，face=0%）；wall 19.8 s（含一次性解压/加载 + 2.5 s 相机启动 + 6 s 运行） |
 | 代码签名与安全提示调查 | `drop` 项目用自签名证书 `CN=LMKdsh`（`sign_drop.ps1`，导入当前用户 Root）签名；`eViacam.exe` Authenticode `NotSigned`，且主机 `dist\eViacam\eViacam.exe` 与暂存副本只有 `:$DATA` 流、无 Zone.Identifier（MOTW）。因此「GitHub 下载的软件不弹/eviacam 不弹」不等于有安全证明：SmartScreen 主要看 MOTW 与下载信誉；自签名对别的电脑无效，只有公信 CA 的 OV/EV/云签名证书才能向公众证明发布者 |
 
+**v0.5.1 实测记录（2027-01-01）：**
+
+| 测试 | 结果 |
+|---|---|
+| 单元测试（主机 + win11test） | **152 项全过**（v0.5.0 的 138 项全部保留；v0.5.1 新增 14 项：个人眼模型特征/训练/保存加载/样本收集/眼框裁剪/引擎个人阈值；手遮眼几何与遮挡抑制；平移 vs 转头分解、旋转增益正负、无肩眼中点代理、pose 丢失重播；新配置钳制与 `--pose-model`/`--calibrate-eyes` CLI） |
+| 主机真实摄像头（源码）握拳暂停 | `--head --dry-run --no-preview --duration 8 --verbose`：`[2.311s] hand pose=fist src=shoulders occluded=False` → `[2.320s] hand pause (paused=True)`，状态 `hand pause (fist); open palm to resume`，此后无新 `move`；238 帧 / 8.001 s、29.75 fps、face 100%、hand_infer 14.51 ms、pose_infer 13.37 ms、pose_hits=80 |
+| 主机真实摄像头（源码）性能对比 | 默认 face+hand+pose（每 3 帧）29.75–29.8 fps（face ~9.6 ms、hand ~11.3 ms、pose ~13.7 ms，face 100%、src=shoulders）；关肩部 29.97 fps；某次偶发 13.3 fps 复测恢复正常（瞬时主机负载） |
+| win11test 真实摄像头（源码） | 摄像头直通在重启 VM 后恢复；`--head --dry-run --duration 8 --verbose`：240 帧 / 8.022 s、**29.92 fps**、face 100%、pose_hits=80、src=shoulders；约 5.99 s 握拳 → `hand pause (paused=True)` 后 `move` 停在 41；exit 0 |
+| 单文件 exe 构建（win11test, PyInstaller 6.22.3） | `python tools/build_exe.py` 约 102 s 出 `release\hands_control.exe`：**150,028,784 字节**，SHA-256 `B514DC9A6E30E18CD1F2E0B0904E6041DDEAD23949E2440FC80E8F96F99DB498`；包内含 hand/face/pose 三个模型 |
+| 单文件 exe CLI 模式实测（win11test 真实摄像头） | `hands_control.exe --config config.json --head --dry-run --no-preview --duration 8`：exit 0，239 帧 / 8.009 s、29.84 fps、face 100%、pose_hits=80、src=shoulders，约 4 s 握拳后状态 `hand pause (fist)`、`move` 停在 25 |
+| 单文件 exe 暂存副本实测（主机真实摄像头） | `%LOCALAPPDATA%\hands_control\app\hands_control.exe --head --dry-run --duration 8`：exit 0，240 帧 / 8.018 s、**29.93 fps**、face 100%、pose_hits=80、src=shoulders，握拳后 `hand pause`、`move` 停在 4 |
+| 单文件 exe 眼睛校准窗口冒烟（主机） | `--calibrate-eyes --duration 4`：窗口正常创建并退出，exit 0；`[calibration-summary] samples_open=0 samples_closed=0 model_saved=False exit_code=0`（未模拟按键采样） |
+| win11test GUI 截图核对 | 0.5.1 三页：手势控制/全局设置未回归；eVIacam 页新增肩部参考、旋转增益 X/Y、小眼睛适配、个人阈值、校准按钮与状态标签，压缩提示文字后底部「保存 eVIacam 配置 / 保存并干跑测试 / 保存并启动头部控制 / 暂停恢复 / 停止」与状态行全部可见无裁切 |
+
+**v0.5.1 未验证 / 需 LMK 亲自验收：**
+- **真实眨眼训练/使用**：校准窗口的按键采样与 `eye_model.json` 训练在真实摄像头前由我无法代替（单测已覆盖特征/训练/保存/加载/阈值），需要你在 GUI 点「采集/训练个人眨眼模型…」按 `O`/`C`/`T` 采一轮真实样本后，再看预览左上角的 `L/R open/CLOSED` 是否比通用分数更贴合。
+- **转头/抬头真实手感**：肩部检测已真实跑通（pose_hits=80、src=shoulders、约 30 fps），但转头/抬头的方向、增益大小与平移分离是否顺手需要你在屏幕前试；方向反了可把对应 `head_rotation_gain_*` 调成负值，太灵敏就调小/调 0（只用平移）。
+- **手遮眼抑制的真实触发**：逻辑与几何由单测覆盖，实际遮挡帧的体验需真人验证（用手遮住一只眼时预览不应显示该眼 CLOSED、指针应冻结）。
+- VM 摄像头直通在本次中途曾失败（`Integrated Camera Unknown / CM_PROB_PHANTOM`），重启 VM 后恢复并完成上述真实摄像头实测；若以后 VM 再失去摄像头，真机验证可在主机做。
+
 **未验证 / 边界（如实说明）：**
 
-- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键）由 138 项单元测试覆盖。v0.3.0 新默认阈值（`pinch_on=0.30`、`pinch_fast_on=0.22`、`pinch_commit_on=0.26`、`drag_hold_s=0.22`、`drag_move_px=18`）按 MediaPipe 样例与几何推算设定，未针对你的手型做标定；若仍偏松或偏紧可在 GUI 滑杆/数值框微调。
+- 自动化运行期间无法由我摆出持续的标准手势，所以**逐手势的真实手感（点击误触率、拖拽顺手度、滚轮速度、灵敏度主观感受）需要 LMK 本人上手验收**；逻辑层（捏合/拖拽/右键/滚动/冻结/暂停/丢手松键，以及 v0.5.1 的遮眼抑制/肩部参考/个人眼模型）由 152 项单元测试覆盖。v0.3.0 新默认阈值（`pinch_on=0.30`、`pinch_fast_on=0.22`、`pinch_commit_on=0.26`、`drag_hold_s=0.22`、`drag_move_px=18`）按 MediaPipe 样例与几何推算设定，未针对你的手型做标定；若仍偏松或偏紧可在 GUI 滑杆/数值框微调。
 - **v0.4.1 3D 共识的实际手感未由真人摆姿势验证**：转动/侧对镜头时是否仍有极端误判需 LMK 实测；若捏合变难触发可略调高 `pinch_on`；若张开手仍被判握拳请把 `--dry-run --verbose` 日志或短视频表现反馈，我再针对性调 3D/2D 权重。
 - **v0.4.0 偏移速度手感的实机验证同样需要 LMK 亲手做**：自动化只验证了逻辑与离线预览。`velocity_gain=2.0`、`velocity_deadzone=0.06` 是保守起点；若觉得慢/快或易抖，在 GUI 调这两个滑杆后重试。测试中镜头前无人手，因此未做“真人手在速度模式下实际移动鼠标”的端到端观察；逻辑层已由合成关键点单测覆盖。
 - **eViacam 集成的边界**：本仓库只集成调用，不修改 eViacam 源码、不打包其二进制（GPLv3，113 MB 运行时）；首次使用需按上文下载 r2 zip 并解压到 `dist\eViacam\`。自动化已验证启动/自动启用/30fps 跟踪/强制停止/摄像头释放，但**头部控制的实际手感（X/Y 速度、加速度、平滑度、停留点击时间、点击栏）需 LMK 本人在真实摄像头前验收**；「停止头部控制」会强制终止 eViacam 进程（不弹它自带的退出确认框），eViacam 窗口内临时改的设置若未由本 GUI 重启不会被保留。`auto` 摄像头协商在测试链路上约 1–2 分钟，默认的 `640x480@30` 约 8–10 s。
 - 未测试 1280×720/1080p 采集下的本程序延迟（VM 直通链路只稳定给 640×480@30；MediaPipe 内部输入尺寸固定，预计推理耗时变化不大，主要增加取流/缩放开销）。
 - GUI 在 Windows 11 中文系统上实测（VM：Python 3.12.10、141% 缩放；主机：Python 3.15.3）；更高分辨率/深色主题/多显示器布局未逐一验证。GUI 中文界面未做英文翻译。主机 GUI 实际窗口由 LMK 本人上手验收。
 - 仅适配单摄像头、单手、单个主显示器；多显示器/高 DPI 缩放/多手尚未支持。绝对模式使用主屏物理像素。
-- 程序未签名、未打包 exe；需要 Python 3.12+ 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
+- 程序未签名；单文件 exe 已构建（v0.5.1 约 143 MiB），源码运行需要 Python 3.12+ 环境（已提供 `requirements.txt` 与模型文件，可离线运行）。
 
 ### v0.2.1 / v0.2.2 修复：主机上 GUI 启动返回码 1 / 摄像头打不开（现已合并为单一环境）
 
@@ -350,9 +399,9 @@ python -m hands_control --image some.jpg          # 离线单图检测模型（�
 
 ## 五、隐私与本地处理
 
-- `hands_control` 代码中**没有任何网络请求**：摄像头帧只在进程内存中传给 MediaPipe；只有 21 个手部关键点坐标交给手势状态机；不写视频、不保存截图、不发遥测。
-- 首次 `pip install` 与 `tools/download_model.py` 需要联网；仓库已包含 `models/hand_landmarker.task`（7,819,105 字节，SHA-256 `FBC2A30080C3C557093B5DDFC334698132EB341044CCEE322CCF8BCF3607CDE1`），之后可断网运行。
-- 模型来自 `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`（官方 MediaPipe 模型库）。MediaPipe 是 Google 的开源库；本项目只调用其本地 Tasks API。
+- `hands_control` 代码中**没有任何网络请求**：摄像头帧只在进程内存中传给 MediaPipe；只有 21 个手部关键点坐标交给手势状态机；个人眼模型校准只保存归一化眼部特征、均值/方差与逻辑回归权重到本地 `eye_model.json`，不保存原始图像；不写视频、不保存截图、不发遥测。
+- 首次 `pip install` 与 `tools/download_model.py` 需要联网；仓库已包含 `models/hand_landmarker.task`（7,819,105 字节，SHA-256 `FBC2A30080C3C557093B5DDFC334698132EB341044CCEE322CCF8BCF3607CDE1`）、`models/face_landmarker.task`（3,758,596 字节）与 `models/pose_landmarker_lite.task`（5,777,746 字节，SHA-256 `59929E1D1EE95287735DDD833B19CF4AC46D29BC7AFDDBBF6753C459690D574A`），之后可断网运行。
+- 模型来自 MediaPipe 官方模型库：`hand_landmarker`、`face_landmarker`、`pose_landmarker_lite`（`https://storage.googleapis.com/mediapipe-models/...`，float16/latest）。MediaPipe 是 Google 的开源库；本项目只调用其本地 Tasks API。
 
 ## 六、代码结构
 
@@ -364,8 +413,10 @@ hands_control/
   landmarks.py             21 点手部几何：掌心/指伸/捏合/归一化
   filters.py               1-Euro 自适应低通滤波器
   gestures.py              可配置映射的触控板手势状态机（纯逻辑，可单测）
-  face_tracker.py          MediaPipe Face Landmarker 封装（鼻尖 + eyeBlinkLeft/Right）
-  head_engine.py           增强头部控制纯逻辑：头部移动、眨眼/单眼眨眼检测、握拳暂停状态机
+  face_tracker.py          MediaPipe Face Landmarker 封装（鼻尖、eyeBlinkLeft/Right、眼框中点/眼框/眼距）
+  pose_tracker.py          MediaPipe Pose Landmarker lite 封装（双肩中点/宽度作平移参考）
+  eye_model.py             个人睁/闭眼模型：眼部 patch 特征、样本收集、逻辑回归训练、保存/加载
+  head_engine.py           增强头部控制纯逻辑：平移+旋转分解、眨眼/单眼眨眼检测、握拳暂停状态机、遮眼抑制
   eviacam.py               v0.4.x 外部 eViacam 启动模块（保留兼容/历史；v0.5.0 GUI 不再调用）
   mouse.py                 Windows 鼠标注入 + DryRun 记录器
   tracker.py               MediaPipe HandLandmarker 封装（本地推理）
@@ -376,12 +427,13 @@ models/hand_landmarker.task  MediaPipe 手部关键点模型
 tools/download_model.py     模型下载与 SHA-256 校验
 tools/winrt_camera.cpp      WinRT MediaCapture 采集 helper 源码（C++/WinRT）
 tools/bin/winrt_camera.exe  预编译 helper（x64，约 191 KB；运行时复制到 %LOCALAPPDATA%\hands_control\bin）
-tests/                      138 项单元测试 + 合成手部关键点生成器
+tests/                      152 项单元测试 + 合成手部关键点生成器
 config.example.json         全量默认配置
 models/face_landmarker.task MediaPipe Face Landmarker 模型（3,758,596 B，SHA-256 64184E22…BC9FF）
+models/pose_landmarker_lite.task MediaPipe Pose Landmarker lite 模型（5,777,746 B，SHA-256 59929E1D…D574A）
 tools/app_entry.py          单文件 exe 入口（无参数/--gui → GUI，其余 → CLI）
 tools/build_exe.py          PyInstaller 单文件构建脚本（输出 release\hands_control.exe）
-release/hands_control.exe   已构建的单文件 exe（145 MB，已 gitignore，不入库）
+release/hands_control.exe   已构建的单文件 exe（v0.5.1 约 150 MB，已 gitignore，不入库）
 eviacam-profile.ini / eviacam-run.log   v0.4.x 外部 eViacam 遗留文件（v0.5.0 不再生成；gitignore）
 docs/RESEARCH.md            开源方案调研与取舍
 setup_runtime.cmd           在主机唯一 Python 环境中安装/更新依赖
@@ -411,7 +463,7 @@ run_exe.cmd                 启动单文件 exe（先暂存到 %LOCALAPPDATA%\ha
 python -m unittest discover -s tests -v
 ```
 
-不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、WinRT helper 暂存路径、单图/摄像头/命令测试共 65 项；v0.3 增至 73 项；v0.4 新增 26 项共 99 项；**v0.4.1 新增 10 项共 109 项**：eViacam 工作区 Low 完整性暂存（复制/缓存/已暂存/外部安装版/查找暂存目录）、3D 距离旋转不变性、3D/2D 捏合与伸指共识、预览窗置顶配置与 CLI。；**v0.5.0 新增 29 项共 138 项**：眨眼/单眼眨眼检测与时长阈值、握拳暂停状态机、头部移动引擎、`pose_from_hand`、头部配置与 `--head` CLI。
+不依赖摄像头和 MediaPipe 的纯逻辑测试：几何提取、方向/镜像、左右键互斥与滞回、点击/拖拽/右键单次触发、V 字滚轮方向与冻结、握拳、丢手/暂停自动松键、绝对模式、1-Euro 滤波、配置校验、命令行与 DryRun 鼠标；v0.2 新增映射校验与 JSON 往返、四向移动方向/速度/灵敏度缩放、斜向组合、按住连续滚轮上下、自定义姿态触发点击/拖拽/右键、握拳覆盖冻结、禁用映射、自定义手势滚轮跟随、WinRT helper 暂存路径、单图/摄像头/命令测试共 65 项；v0.3 增至 73 项；v0.4 新增 26 项共 99 项；**v0.4.1 新增 10 项共 109 项**：eViacam 工作区 Low 完整性暂存（复制/缓存/已暂存/外部安装版/查找暂存目录）、3D 距离旋转不变性、3D/2D 捏合与伸指共识、预览窗置顶配置与 CLI。；**v0.5.0 新增 29 项共 138 项**：眨眼/单眼眨眼检测与时长阈值、握拳暂停状态机、头部移动引擎、`pose_from_hand`、头部配置与 `--head` CLI；**v0.5.1 新增 14 项共 152 项**：个人眼模型特征/训练/保存加载/样本收集/眼框裁剪/个人阈值、手遮眼几何与抑制、平移 vs 转头分解、旋转增益正负、无肩眼中点代理、pose 丢失重播、新配置钳制与 CLI。
 
 真实模型/摄像头自检：
 
@@ -426,7 +478,8 @@ python -m hands_control --dry-run --no-preview --duration 10 --log-interval 2
 - **v0.3（已完成）**：3D world landmarks 捏合/指伸判定、左键点击/拖拽分离、单帧强捏合快速通道、收紧默认阈值、GUI 新增快速点击/拖拽参数。
 - **v0.4（已完成）**：偏移速度鼠标模式（握拳→张开定原点、偏移=速度、离画面/暂停删除原点、死区与增益可调）；GUI 第四页签整合 eViacam r2 头部控制（独立 INI、自动启用、启停、摄像头协商参数、X/Y 速度/加速度/平滑度/停留点击）。
 - **v0.5（已完成）**：搁置手势；内置 eVIacam 增强头部控制（Face Landmarker 头动、眨眼/单眼眨眼点击默认 ≥200ms、握拳暂停/张开恢复）；GUI 三大区重构；单文件 exe 构建（PyInstaller）。
-- **v0.6**：手势参数自校准向导（引导捏合 3 秒自动算阈值）、托盘图标、打包独立 exe（PyInstaller）、横向滚动/缩放、映射方案切换；头部姿态备用输入（接 MediaPipe Face Landmarker）；多显示器与 DPI 适配；每应用配置。
+- **v0.5.1（已完成）**：握拳暂停失效修复（帧间保持手部姿势、握拳即暂停）；手/拳遮挡眼睛抑制；个人睁/闭眼自训练模型（校准窗口 + `eye_model.json`）；肩部参考点与转头/抬头附加增益；eVIacam 页布局修正。
+- **v0.6**：手势参数自校准向导（引导捏合 3 秒自动算阈值）、托盘图标、横向滚动/缩放、映射方案切换；多显示器与 DPI 适配；每应用配置。
 - **视线**：评估接入 EyeGestures 做「看向哪里 → 指针候选位置」，与手势点击/滚动组合；需先解决 GPL-3.0 许可边界与标定体验（见 `docs/RESEARCH.md`）。
 - **更深的手势**：双手捏合缩放、OK 手势确认、自定义手势录制。
 
@@ -444,5 +497,5 @@ python -m hands_control --dry-run --no-preview --duration 10 --log-interval 2
 - MediaPipe / LiteRT：Apache-2.0
 - OpenCV（opencv-contrib-python）：Apache-2.0
 - NumPy：BSD-3-Clause
-- `models/hand_landmarker.task`：MediaPipe 官方发布的模型文件（Apache-2.0）
+- `models/hand_landmarker.task`、`models/face_landmarker.task`、`models/pose_landmarker_lite.task`：MediaPipe 官方发布的模型文件（Apache-2.0）
 - Enable Viacam（eViacam）为独立的 GNU GPL v3 程序，不包含在本仓库源码许可内，也不随仓库分发其二进制；v0.5.0 起 GUI 使用内置 Face Landmarker 头部控制，不再需要/调用外部 eViacam（v0.4.x 的 `eviacam.py` 仅作历史兼容保留）。

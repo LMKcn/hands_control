@@ -106,6 +106,16 @@ class Settings:
     head_hand_pause: bool = True
     head_hand_frames: int = 2          # stable frames required to accept open/fist pose
     head_hand_interval: int = 3        # run the hand model every N camera frames
+    # shoulder reference + rotation-aware tracking
+    pose_model_path: str = "models/pose_landmarker_lite.task"
+    head_use_shoulders: bool = True    # use Pose Landmarker shoulder centre as translation reference
+    head_pose_interval: int = 3        # run the pose model every N camera frames
+    head_rotation_gain_x: float = 1.5  # extra gain for in-place turn (nose relative to shoulder/eyes)
+    head_rotation_gain_y: float = 1.5  # extra gain for head tilt/up-down (nose relative to shoulder/eyes)
+    # personal eye open/closed model trained from user-labelled frames
+    eye_model_enabled: bool = True
+    eye_model_path: str = "eye_model.json"
+    eye_model_threshold: float = 0.50
 
     # ------------------------------------------------------------------
     def __post_init__(self) -> None:
@@ -186,6 +196,14 @@ class Settings:
         self.head_hand_pause = bool(self.head_hand_pause)
         self.head_hand_frames = int(max(1, min(10, self.head_hand_frames)))
         self.head_hand_interval = int(max(1, min(10, self.head_hand_interval)))
+        self.pose_model_path = str(self.pose_model_path or "models/pose_landmarker_lite.task")
+        self.head_use_shoulders = bool(self.head_use_shoulders)
+        self.head_pose_interval = int(max(1, min(10, self.head_pose_interval)))
+        self.head_rotation_gain_x = float(max(-8.0, min(8.0, self.head_rotation_gain_x)))
+        self.head_rotation_gain_y = float(max(-8.0, min(8.0, self.head_rotation_gain_y)))
+        self.eye_model_enabled = bool(self.eye_model_enabled)
+        self.eye_model_path = str(self.eye_model_path or "eye_model.json")
+        self.eye_model_threshold = float(max(0.1, min(0.9, self.eye_model_threshold)))
         return self
 
     def to_dict(self) -> Dict[str, Any]:
